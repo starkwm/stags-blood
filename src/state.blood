@@ -1,0 +1,180 @@
+/// Tag membership and active view state for managed windows.
+namespace stags
+
+/// Identifies one window by its owning process and CoreGraphics window ID.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct WindowKey {
+    pub id: u32
+    pub pid: i32
+}
+
+/// Orders window keys by `(pid, id)` for deterministic reconciliation and persistence.
+pub fn compare_window_key(a: WindowKey, b: WindowKey) -> Ordering {
+    if a.pid < b.pid { return .Less }
+    if a.pid > b.pid { return .Greater }
+    if a.id < b.id { return .Less }
+    if a.id > b.id { return .Greater }
+    .Equal
+}
+
+/// Errors produced when validating or mutating tag state.
+@derive(Copy, Eq, Show)
+pub enum TagError {
+    EmptyTags
+    EmptyTagName
+    UnknownWindow
+    LastWindowTag
+    LastVisibleTag
+}
+
+/// Human-readable description matching Swift `TagError`.
+pub fn TagError.message(e: TagError) -> str {
+    match e {
+        .EmptyTags => "At least one tag is required."
+        .EmptyTagName => "Tag names must not be empty."
+        .UnknownWindow => "Window is not managed."
+        .LastWindowTag => "A window must keep at least one tag."
+        .LastVisibleTag => "At least one tag must remain visible."
+    }
+}
+
+/// Tracks active view tags, known tags, primary adoption tag, and per-window tag sets.
+pub struct TagState {
+    pub active_tags: Set<str>
+    pub primary_tag: str
+    pub known_tags: Set<str>
+    pub tags_by_window: Map<WindowKey, Set<str>>
+}
+
+/// Creates a fresh tag state with tag `"1"` active, primary, and known.
+pub fn TagState.new() -> TagState {
+    let active = Set.new<str>()
+    let _ = active.insert("1")
+    let known = Set.new<str>()
+    let _ = known.insert("1")
+    TagState {
+        active_tags: move active
+        primary_tag: "1"
+        known_tags: move known
+        tags_by_window: Map.new<WindowKey, Set<str>>()
+    }
+}
+
+/// Returns a copy of the tags assigned to `window`, or `.None` if unmanaged.
+pub fn TagState.tags_for(s: TagState, window: WindowKey) -> Option<Set<str>> {
+    s.tags_by_window.lookup(window)
+}
+
+/// Returns whether `window` shares at least one tag with the active view.
+pub fn TagState.is_visible(s: TagState, window: WindowKey) -> bool {
+    let .Some(tags) = s.tags_by_window.lookup(window) else { return false }
+    for tag in tags.items_view() {
+        if s.active_tags.contains(tag) { return true }
+    }
+    false
+}
+
+/// Adopts an unmanaged window onto `primary_tag`. Already-managed windows keep their tags.
+pub fn TagState.adopt(mut s: TagState, window: WindowKey) {
+    if !s.tags_by_window.contains(window) {
+        let initial = Set.new<str>()
+        let _ = initial.insert(s.primary_tag.clone())
+        s.tags_by_window.insert(window, move initial)
+    }
+}
+
+/// Removes `window` from tag state.
+pub fn TagState.forget(mut s: TagState, window: WindowKey) {
+    let _ = s.tags_by_window.remove(window)
+}
+
+/// Replaces the active tag view, optionally choosing which active tag becomes primary.
+pub fn TagState.set_view(mut s: TagState, tags: Set<str>, primary: Option<str>) fails { TagError } {
+    validate_tags(tags)?
+    if primary is .Some(p) {
+        if !tags.contains(p) { fail .EmptyTagName }
+    }
+    s.active_tags = tags.clone()
+    s.primary_tag = if primary is .Some(p) { p.clone() } else { first_sorted_tag(tags) }
+    for tag in tags.items_view() {
+        let _ = s.known_tags.insert(tag.clone())
+    }
+}
+
+/// Toggles `tag` in the active view, refusing to hide the last visible tag.
+pub fn TagState.toggle_view(mut s: TagState, tag: str) fails { TagError } {
+    validate_tag_name(tag)?
+    if s.active_tags.contains(tag) {
+        if s.active_tags.len() <= 1 { fail .LastVisibleTag }
+        let _ = s.active_tags.remove(tag)
+        if s.primary_tag == tag {
+            s.primary_tag = first_sorted_tag(s.active_tags)
+        }
+    } else {
+        let _ = s.active_tags.insert(tag.clone())
+        let _ = s.known_tags.insert(tag.clone())
+    }
+}
+
+/// Replaces the tags assigned to a managed `window`.
+pub fn TagState.set_tags(mut s: TagState, tags: Set<str>, window: WindowKey) fails { TagError } {
+    validate_tags(tags)?
+    if !s.tags_by_window.contains(window) { fail .UnknownWindow }
+    s.tags_by_window.insert(window, tags.clone())
+    for tag in tags.items_view() {
+        let _ = s.known_tags.insert(tag.clone())
+    }
+}
+
+/// Adds `tag` to a managed `window`.
+pub fn TagState.add_tag(mut s: TagState, tag: str, window: WindowKey) fails { TagError } {
+    validate_tag_name(tag)?
+    let .Some(current) = s.tags_by_window.lookup(window) else { fail .UnknownWindow }
+    let _ = current.insert(tag.clone())
+    s.tags_by_window.insert(window, move current)
+    let _ = s.known_tags.insert(tag.clone())
+}
+
+/// Removes `tag` from a managed `window`, refusing to remove its last remaining tag.
+pub fn TagState.remove_tag(mut s: TagState, tag: str, window: WindowKey) fails { TagError } {
+    let .Some(current) = s.tags_by_window.lookup(window) else { fail .UnknownWindow }
+    if !current.contains(tag) { return }
+    if current.len() <= 1 { fail .LastWindowTag }
+    let _ = current.remove(tag)
+    s.tags_by_window.insert(window, move current)
+}
+
+/// Builds a `Set<str>` from a slice of tag names.
+pub fn tag_set(items: [str]) -> Set<str> {
+    let out = Set.new<str>()
+    for item in items {
+        let _ = out.insert(item.clone())
+    }
+    out
+}
+
+/// Returns the tags in `tags` sorted lexicographically.
+pub fn sorted_tags(tags: Set<str>) -> Vec<str> {
+    let list: Vec<str> = []
+    for item in tags.items_view() {
+        list.push(item.clone())
+    }
+    list.sort()
+    list
+}
+
+priv fn validate_tags(tags: Set<str>) fails { TagError } {
+    if tags.len() == 0 { fail .EmptyTags }
+    for tag in tags.items_view() {
+        validate_tag_name(tag)?
+    }
+}
+
+priv fn validate_tag_name(tag: str) fails { TagError } {
+    if tag.trim().is_empty() { fail .EmptyTagName }
+}
+
+priv fn first_sorted_tag(tags: Set<str>) -> str {
+    let sorted = sorted_tags(tags)
+    if sorted.len() > 0 { sorted[0].clone() } else { "" }
+}

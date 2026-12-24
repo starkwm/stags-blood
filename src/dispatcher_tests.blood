@@ -1,0 +1,448 @@
+/// Hermetic tests for `belongs_to_active_space` and `TagCommandDispatcher`.
+namespace stags
+
+priv const SPACE_1: skylight.types.SpaceId = skylight.types.SpaceId { value: 1 }
+priv const SPACE_2: skylight.types.SpaceId = skylight.types.SpaceId { value: 2 }
+
+priv fn setup_single_window(
+    pid: i32,
+    id: u32,
+    bundle_id: str,
+    frame: macos.Rect,
+) needs { macos.fake.Control, skylight.fake.Control } {
+    macos.fake.Control.set_displays([macos.Rect { x: 0.0, y: 0.0, width: 800.0, height: 600.0 }])
+    macos.fake.Control.activate(macos.apps.App {
+        pid
+        name: "Test"
+        bundle_id: .Some(bundle_id.clone())
+        kind: .Regular
+    })
+    macos.fake.Control.set_window(macos.fake.WindowSpec { id, pid, frame })
+    macos.fake.Control.set_focused_window(.Some(id))
+    skylight.fake.Control.set_active_space(.Some(SPACE_1))
+    skylight.fake.Control.set_window_spaces(id, [SPACE_1])
+}
+
+test "belongs_to_active_space accepts active Space, rejects other Spaces and failed queries" {
+    provide { skylight.fake.Spaces } {
+        skylight.fake.Control.set_window_spaces(20, [SPACE_1, SPACE_2])
+        assert belongs_to_active_space(20, SPACE_2)
+
+        skylight.fake.Control.set_window_spaces(20, [SPACE_1])
+        assert !belongs_to_active_space(20, SPACE_2)
+        assert !belongs_to_active_space(21, SPACE_2)
+
+        skylight.fake.Control.set_error(.Some(.QueryFailed("SLSCopySpacesForWindows")))
+        assert !belongs_to_active_space(20, SPACE_1)
+    }
+}
+
+test "dispatcher parks and restores windows, records journal, and exposes snapshot schema" {
+    provide { macos.fake.Mac, skylight.fake.Spaces, std.sys.MemFs, std.sys.Process.Test } {
+        let original = macos.Rect { x: 100.0, y: 80.0, width: 150.0, height: 90.0 }
+        setup_single_window(100, 20, "test.app", original)
+
+        let journal_path = "/state/stags/parking.json"
+        let dispatcher = TagCommandDispatcher.new(ParkingJournal.open(journal_path)?)
+        dispatcher.poll()
+        let _ = dispatcher.take_change()
+
+        // Verify query snapshot schema.
+        let .Reply(q) = dispatcher.dispatch(ipc.message.ControlRequest { command: "query" }) else {
+            assert false
+            return
+        }
+        assert q.ok
+        let .Some(snap) = q.value else { assert false; return }
+        assert snap.get("primaryTag")?.as_str() == .Some("1")
+        assert snap.get("activeTags")?.at(0)?.as_str() == .Some("1")
+        assert snap.get("tags")?.at(0)?.as_str() == .Some("1")
+        let w0 = snap.get("windows")?.at(0)?
+        assert w0.get("id")?.as_u64() == .Some(20)
+        assert w0.get("pid")?.as_i64() == .Some(100)
+        assert w0.get("app")?.as_str() == .Some("Test")
+        assert w0.get("bundleId")?.as_str() == .Some("test.app")
+        assert w0.get("desiredVisible")?.as_bool() == .Some(true)
+        assert w0.get("parked")?.as_bool() == .Some(false)
+        assert w0.get("parkingRecorded")?.as_bool() == .Some(false)
+        assert w0.get("frame")?.get("x")?.as_f64() == .Some(100.0)
+
+        // Switching to an unused tag parks the window at the bottom-right display edge.
+        let .Reply(parked) = dispatcher.dispatch(ipc.message.ControlRequest {
+            command: "view"
+            arguments: ["work"]
+        }) else { assert false; return }
+        assert parked.ok
+        assert dispatcher.take_change().is_some()
+
+        let .Some(parked_frame) = macos.ax.Accessibility.window_frame(100, 20) else { assert false; return }
+        assert parked_frame.x == 799.0 && parked_frame.y == 599.0
+        assert ParkingGeometry.visible_area(parked_frame, macos.displays.Displays.screen_frames()) <= 1.0
+        let reloaded = ParkingJournal.open(journal_path)?
+        assert reloaded.entries.get(WindowKey { pid: 100, id: 20 })?.original_frame == WindowFrame.from_rect(original)
+
+        // Switching back restores the window and clears the journal.
+        let .Reply(back) = dispatcher.dispatch(ipc.message.ControlRequest {
+            command: "view"
+            arguments: ["1"]
+        }) else { assert false; return }
+        assert back.ok
+        assert macos.ax.Accessibility.window_frame(100, 20) == .Some(original)
+        assert ParkingJournal.open(journal_path)?.entries.len() == 0
+    }
+}
+
+test "refused move retains journal entry and surfaces errors until retried" {
+    provide { macos.fake.Mac, skylight.fake.Spaces, std.sys.MemFs, std.sys.Process.Test } {
+        let original = macos.Rect { x: 100.0, y: 80.0, width: 150.0, height: 90.0 }
+        setup_single_window(100, 20, "test.app", original)
+
+        let journal_path = "/state/stags/parking.json"
+        let dispatcher = TagCommandDispatcher.new(ParkingJournal.open(journal_path)?)
+        dispatcher.poll()
+
+        // Refuse parking move.
+        macos.fake.Control.set_window(macos.fake.WindowSpec {
+            id: 20
+            pid: 100
+            frame: original
+            refuse_move: true
+        })
+        let .Reply(park_fail) = dispatcher.dispatch(ipc.message.ControlRequest {
+            command: "view"
+            arguments: ["work"]
+        }) else { assert false; return }
+        assert !park_fail.ok
+        assert park_fail.error == .Some("Could not park window 20.")
+        let .Some(snap) = park_fail.value else { assert false; return }
+        assert snap.get("windows")?.at(0)?.get("error")?.as_str()
+            == .Some("Accessibility refused the parking move.")
+
+        // Allow parking, then refuse restore.
+        macos.fake.Control.set_window(macos.fake.WindowSpec { id: 20, pid: 100, frame: original })
+        let .Reply(park_ok) = dispatcher.dispatch(ipc.message.ControlRequest {
+            command: "view"
+            arguments: ["work"]
+        }) else { assert false; return }
+        assert park_ok.ok
+        let .Some(parked_frame) = macos.ax.Accessibility.window_frame(100, 20) else { assert false; return }
+
+        macos.fake.Control.set_window(macos.fake.WindowSpec {
+            id: 20
+            pid: 100
+            frame: parked_frame
+            refuse_move: true
+        })
+        let .Reply(stop_fail) = dispatcher.dispatch(ipc.message.ControlRequest { command: "stop" }) else {
+            assert false
+            return
+        }
+        assert !stop_fail.ok
+        assert stop_fail.error == .Some("Could not restore window 20.")
+        assert ParkingJournal.open(journal_path)?.entries.get(WindowKey { pid: 100, id: 20 })?.original_frame
+            == WindowFrame.from_rect(original)
+
+        // Allow restore again and stop succeeds with Shutdown.
+        macos.fake.Control.set_window(macos.fake.WindowSpec { id: 20, pid: 100, frame: parked_frame })
+        let .Shutdown(stop_ok) = dispatcher.dispatch(ipc.message.ControlRequest { command: "stop" }) else {
+            assert false
+            return
+        }
+        assert stop_ok.ok
+        assert macos.ax.Accessibility.window_frame(100, 20) == .Some(original)
+        assert ParkingJournal.open(journal_path)?.entries.len() == 0
+    }
+}
+
+test "active Space mismatch blocks mutating commands and prevents stale recovery" {
+    provide { macos.fake.Mac, skylight.fake.Spaces, std.sys.MemFs, std.sys.Process.Test } {
+        let original = macos.Rect { x: 1.0, y: 2.0, width: 150.0, height: 90.0 }
+        let parked = macos.Rect { x: 799.0, y: 599.0, width: 150.0, height: 90.0 }
+        setup_single_window(100, 20, "test.app", parked)
+
+        let journal_path = "/state/stags/parking.json"
+        let seed = ParkingJournal.open(journal_path)?
+        seed.record(WindowFrame.from_rect(original), WindowKey { pid: 100, id: 20 }, "test.app")?
+
+        // Active Space unavailable rejects mutating commands.
+        skylight.fake.Control.set_active_space(.None)
+        let dispatcher = TagCommandDispatcher.new(ParkingJournal.open(journal_path)?)
+        let .Reply(unavail) = dispatcher.dispatch(ipc.message.ControlRequest {
+            command: "view"
+            arguments: ["work"]
+        }) else { assert false; return }
+        assert !unavail.ok
+        assert unavail.error == .Some(DaemonError.ActiveSpaceUnavailable.message())
+
+        // On Space 2, window on Space 1 is not discovered or restored.
+        skylight.fake.Control.set_active_space(.Some(SPACE_2))
+        dispatcher.poll()
+        assert macos.fake.Control.moves().is_empty()
+        assert ParkingJournal.open(journal_path)?.entries.len() == 1
+        let .Reply(q2) = dispatcher.dispatch(ipc.message.ControlRequest { command: "query" }) else {
+            assert false
+            return
+        }
+        let .Some(s2) = q2.value else { assert false; return }
+        assert s2.get("windows")?.len() == 0
+
+        // Returning to Space 1 recovers the parked window to its original frame.
+        skylight.fake.Control.set_active_space(.Some(SPACE_1))
+        dispatcher.poll()
+        assert macos.fake.Control.moves() == [macos.fake.WindowMove {
+            pid: 100
+            id: 20
+            point: macos.Point { x: 1.0, y: 2.0 }
+        }]
+        assert ParkingJournal.open(journal_path)?.entries.len() == 0
+    }
+}
+
+test "3-poll disappearance grace period checks live_window_ids before forgetting" {
+    provide { macos.fake.Mac, skylight.fake.Spaces, std.sys.MemFs, std.sys.Process.Test } {
+        let original = macos.Rect { x: 100.0, y: 80.0, width: 150.0, height: 90.0 }
+        setup_single_window(100, 20, "test.app", original)
+
+        let dispatcher = TagCommandDispatcher.new(ParkingJournal.open("/state/stags/parking.json")?)
+        dispatcher.poll()
+        let key = WindowKey { pid: 100, id: 20 }
+        assert dispatcher.state.tags_for(key) == .Some(tag_set(["1"]))
+
+        // Hide from active Space while still live in WindowServer.
+        skylight.fake.Control.set_window_spaces(20, [SPACE_2])
+        dispatcher.poll()
+        dispatcher.poll()
+        dispatcher.poll()
+        assert dispatcher.state.tags_for(key) == .Some(tag_set(["1"]))
+
+        // Remove window from WindowServer, but simulate window_list unavailable -> still retained.
+        macos.fake.Control.remove_window(20)
+        macos.fake.Control.set_window_list_available(false)
+        dispatcher.poll()
+        assert dispatcher.state.tags_for(key) == .Some(tag_set(["1"]))
+
+        // Once window_list succeeds and confirms absence, forget the window.
+        macos.fake.Control.set_window_list_available(true)
+        dispatcher.poll()
+        assert dispatcher.state.tags_for(key) is .None
+    }
+}
+
+test "journal recovery checks bundleID mismatch and cleans up exited PIDs" {
+    provide { macos.fake.Mac, skylight.fake.Spaces, std.sys.MemFs, std.sys.Process.Test } {
+        let original = macos.Rect { x: 50.0, y: 60.0, width: 200.0, height: 150.0 }
+        let parked = macos.Rect { x: 799.0, y: 599.0, width: 200.0, height: 150.0 }
+        setup_single_window(100, 20, "new.app", parked)
+
+        let journal_path = "/state/stags/parking.json"
+        let seed = ParkingJournal.open(journal_path)?
+        seed.record(WindowFrame.from_rect(original), WindowKey { pid: 100, id: 20 }, "old.app")?
+        seed.record(WindowFrame.from_rect(original), WindowKey { pid: 999, id: 30 }, "gone.app")?
+
+        let dispatcher = TagCommandDispatcher.new(ParkingJournal.open(journal_path)?)
+        dispatcher.poll()
+
+        // Exited PID 999 was pruned from the journal.
+        assert ParkingJournal.open(journal_path)?.entries.lookup(WindowKey { pid: 999, id: 30 }) is .None
+        // Mismatched bundleID was not moved and recorded a recovery error.
+        assert macos.fake.Control.moves().is_empty()
+        let .Reply(q) = dispatcher.dispatch(ipc.message.ControlRequest { command: "query" }) else {
+            assert false
+            return
+        }
+        let .Some(snap) = q.value else { assert false; return }
+        assert snap.get("windows")?.at(0)?.get("error")?.as_str()
+            == .Some("Recovery identity no longer matches this window.")
+    }
+}
+
+test "fullscreen refuses parking, minimized is skipped, and focus_visible_window raises visible" {
+    provide { macos.fake.Mac, skylight.fake.Spaces, std.sys.MemFs, std.sys.Process.Test } {
+        macos.fake.Control.set_displays([macos.Rect { x: 0.0, y: 0.0, width: 800.0, height: 600.0 }])
+        macos.fake.Control.activate(macos.apps.App { pid: 100, name: "App1", bundle_id: .Some("a.1"), kind: .Regular })
+        macos.fake.Control.activate(macos.apps.App { pid: 200, name: "App2", bundle_id: .Some("a.2"), kind: .Regular })
+        macos.fake.Control.set_window(macos.fake.WindowSpec {
+            id: 10
+            pid: 100
+            frame: macos.Rect { x: 10.0, y: 10.0, width: 200.0, height: 150.0 }
+            is_fullscreen: true
+        })
+        macos.fake.Control.set_window(macos.fake.WindowSpec {
+            id: 11
+            pid: 100
+            frame: macos.Rect { x: 20.0, y: 20.0, width: 200.0, height: 150.0 }
+            is_minimized: true
+        })
+        macos.fake.Control.set_window(macos.fake.WindowSpec {
+            id: 20
+            pid: 200
+            frame: macos.Rect { x: 50.0, y: 50.0, width: 200.0, height: 150.0 }
+        })
+        macos.fake.Control.set_focused_window(.Some(10))
+        skylight.fake.Control.set_active_space(.Some(SPACE_1))
+        skylight.fake.Control.set_window_spaces(10, [SPACE_1])
+        skylight.fake.Control.set_window_spaces(11, [SPACE_1])
+        skylight.fake.Control.set_window_spaces(20, [SPACE_1])
+
+        let dispatcher = TagCommandDispatcher.new(ParkingJournal.open("/state/stags/parking.json")?)
+        dispatcher.poll()
+
+        // Tag window 20 onto "work".
+        let .Reply(r_set) = dispatcher.dispatch(ipc.message.ControlRequest {
+            command: "window-set"
+            arguments: ["work"]
+            value: .Some(std.json.Value.from_u64(20))
+        }) else { assert false; return }
+        assert r_set.ok
+
+        // Switching to "work" fails on fullscreen window 10, does not park minimized window 11.
+        let .Reply(r_view) = dispatcher.dispatch(ipc.message.ControlRequest {
+            command: "view"
+            arguments: ["work"]
+        }) else { assert false; return }
+        assert !r_view.ok
+        assert r_view.error == .Some("Native fullscreen window 10 cannot be parked.")
+
+        // Removing fullscreen flag and adding "work" to window 10 lets focus_visible_window focus window 20.
+        macos.fake.Control.clear_history()
+        macos.fake.Control.set_focused_window(.None)
+        let .Reply(r_add) = dispatcher.dispatch(ipc.message.ControlRequest {
+            command: "window-add"
+            arguments: ["work"]
+            value: .Some(std.json.Value.from_u64(10))
+        }) else { assert false; return }
+        assert r_add.ok
+        assert macos.fake.Control.activations().contains(100) || macos.fake.Control.activations().contains(200)
+        assert !macos.fake.Control.raises().is_empty()
+    }
+}
+
+priv service SwitchOnMembershipControl {
+    fn arm_switch(target: Option<skylight.types.SpaceId>)
+}
+
+priv layer SwitchOnMembershipSpaces: skylight.spaces.Spaces, SwitchOnMembershipControl needs { skylight.fake.Control } {
+    let armed: std.sync.Shared<std.sync.Mutex<Option<skylight.types.SpaceId>>> =
+        std.sync.Shared.new_mutex<Option<skylight.types.SpaceId>>(.None)
+
+    fn arm_switch(target: Option<skylight.types.SpaceId>) {
+        armed.with_mutex { mut s => s = target }
+    }
+    fn snapshot() -> skylight.types.SpaceSnapshot fails { skylight.error.Error } {
+        skylight.types.SpaceSnapshot {}
+    }
+    fn active_space() -> Option<skylight.types.SpaceId> fails { skylight.error.Error } {
+        armed.with_mutex { mut s =>
+            if s is .Some(_) { .Some(SPACE_1) } else { .Some(SPACE_2) }
+        }
+    }
+    fn current_space(_display: skylight.types.DisplayId) -> Option<skylight.types.SpaceId> fails { skylight.error.Error } {
+        .None
+    }
+    fn space_type(_space: skylight.types.SpaceId) -> skylight.types.SpaceType fails { skylight.error.Error } {
+        .Desktop
+    }
+    fn space_ids(window_id: u32) -> Vec<skylight.types.SpaceId> fails { skylight.error.Error } {
+        let _ = window_id
+        // Simulate the user switching to Space 2 mid-discovery.
+        let switched = armed.with_mutex { mut s => std.mem.replace(mut s, .None) }
+        let _ = switched
+        [SPACE_1]
+    }
+}
+
+test "switching Spaces mid-discovery aborts poll and prevents stale recovery" {
+    provide { macos.fake.Mac, skylight.fake.Spaces, std.sys.MemFs, std.sys.Process.Test } {
+        provide { SwitchOnMembershipSpaces } {
+            let original = macos.Rect { x: 1.0, y: 2.0, width: 150.0, height: 90.0 }
+            let parked = macos.Rect { x: 799.0, y: 599.0, width: 150.0, height: 90.0 }
+            setup_single_window(100, 20, "test.app", parked)
+            SwitchOnMembershipControl.arm_switch(.Some(SPACE_2))
+
+            let journal_path = "/state/stags/parking.json"
+            let seed = ParkingJournal.open(journal_path)?
+            seed.record(WindowFrame.from_rect(original), WindowKey { pid: 100, id: 20 }, "test.app")?
+
+            let dispatcher = TagCommandDispatcher.new(ParkingJournal.open(journal_path)?)
+            dispatcher.poll()
+
+            assert macos.fake.Control.moves().is_empty()
+            assert ParkingJournal.open(journal_path)?.entries.get(WindowKey { pid: 100, id: 20 })?.original_frame
+                == WindowFrame.from_rect(original)
+            let .Reply(q) = dispatcher.dispatch(ipc.message.ControlRequest { command: "query" }) else {
+                assert false
+                return
+            }
+            let .Some(snap) = q.value else { assert false; return }
+            assert snap.get("windows")?.len() == 0
+        }
+    }
+}
+
+test "discovery skips self PID and non-regular apps; dispatch validates command errors" {
+    provide { macos.fake.Mac, skylight.fake.Spaces, std.sys.MemFs, std.sys.Process.Test } {
+        let self_pid = std.sys.Process.pid().to_i32()
+        macos.fake.Control.set_displays([macos.Rect { x: 0.0, y: 0.0, width: 800.0, height: 600.0 }])
+        macos.fake.Control.activate(macos.apps.App { pid: self_pid, name: "stags", bundle_id: .Some("stags"), kind: .Regular })
+        macos.fake.Control.activate(macos.apps.App { pid: 101, name: "Agent", bundle_id: .Some("agent"), kind: .Accessory })
+        macos.fake.Control.activate(macos.apps.App { pid: 102, name: "Editor", bundle_id: .Some("editor"), kind: .Regular })
+        macos.fake.Control.set_window(macos.fake.WindowSpec {
+            id: 1
+            pid: self_pid
+            frame: macos.Rect { x: 10.0, y: 10.0, width: 100.0, height: 100.0 }
+        })
+        macos.fake.Control.set_window(macos.fake.WindowSpec {
+            id: 2
+            pid: 101
+            frame: macos.Rect { x: 10.0, y: 10.0, width: 100.0, height: 100.0 }
+        })
+        macos.fake.Control.set_window(macos.fake.WindowSpec {
+            id: 3
+            pid: 102
+            frame: macos.Rect { x: 10.0, y: 10.0, width: 100.0, height: 100.0 }
+        })
+        skylight.fake.Control.set_active_space(.Some(SPACE_1))
+        skylight.fake.Control.set_window_spaces(1, [SPACE_1])
+        skylight.fake.Control.set_window_spaces(2, [SPACE_1])
+        skylight.fake.Control.set_window_spaces(3, [SPACE_1])
+
+        let dispatcher = TagCommandDispatcher.new(ParkingJournal.open("/state/stags/parking.json")?)
+        dispatcher.poll()
+
+        let .Reply(q) = dispatcher.dispatch(ipc.message.ControlRequest { command: "query" }) else {
+            assert false
+            return
+        }
+        let .Some(snap) = q.value else { assert false; return }
+        assert snap.get("windows")?.len() == 1
+        assert snap.get("windows")?.at(0)?.get("id")?.as_u64() == .Some(3)
+
+        // Unknown command, no focused window, invalid window number, and view-toggle work as expected.
+        let .Reply(unk) = dispatcher.dispatch(ipc.message.ControlRequest { command: "bogus" }) else {
+            assert false
+            return
+        }
+        assert !unk.ok && unk.error == .Some(DaemonError.UnknownCommand.message())
+
+        macos.fake.Control.set_focused_window(.None)
+        let .Reply(no_focus) = dispatcher.dispatch(ipc.message.ControlRequest {
+            command: "window-add"
+            arguments: ["chat"]
+        }) else { assert false; return }
+        assert !no_focus.ok && no_focus.error == .Some(DaemonError.NoFocusedWindow.message())
+
+        let .Reply(bad_id) = dispatcher.dispatch(ipc.message.ControlRequest {
+            command: "window-add"
+            arguments: ["chat"]
+            value: .Some(std.json.Value.from_f64(1.5))
+        }) else { assert false; return }
+        assert !bad_id.ok && bad_id.error == .Some(DaemonError.InvalidArguments.message())
+
+        let .Reply(toggled) = dispatcher.dispatch(ipc.message.ControlRequest {
+            command: "view-toggle"
+            arguments: ["chat"]
+        }) else { assert false; return }
+        assert toggled.ok
+        assert dispatcher.state.active_tags == tag_set(["1", "chat"])
+    }
+}

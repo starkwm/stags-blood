@@ -1,0 +1,190 @@
+/// Command-line argument parsing, usage text, and deterministic JSON output formatting.
+namespace stags
+
+pub const VERSION: str = "v0.0.2"
+
+pub const USAGE: str = """
+Usage: stags daemon [--socket PATH]
+       stags query [--socket PATH]
+       stags subscribe [--socket PATH]
+       stags view TAG... [--socket PATH]
+       stags view-toggle TAG [--socket PATH]
+       stags window set TAG... [--window ID] [--socket PATH]
+       stags window add TAG [--window ID] [--socket PATH]
+       stags window remove TAG [--window ID] [--socket PATH]
+       stags restore [--socket PATH]
+       stags stop [--socket PATH]
+       stags --version
+"""
+
+/// Errors produced by CLI parsing or daemon error responses.
+@derive(Eq, Show)
+pub enum CLIError {
+    InvalidArguments
+    Daemon(str)
+}
+
+/// Human-readable error message matching Swift `CLIError`.
+pub fn CLIError.message(e: CLIError) -> str {
+    match e {
+        .InvalidArguments => "Invalid arguments. Run stags help for usage."
+        .Daemon(msg) => msg.clone()
+    }
+}
+
+/// Parsed CLI action.
+@derive(Eq)
+pub enum CLICommand {
+    Help
+    Version
+    Daemon { socket_path: str }
+    Client { request: ipc.message.ControlRequest, socket_path: str }
+}
+
+/// Parses command-line arguments (excluding `argv[0]`) into a `CLICommand`.
+pub fn CLICommand.parse(arguments: [str]) -> CLICommand needs { std.sys.Env } fails { CLIError } {
+    if arguments.len == 0 { return .Help }
+    let command = arguments[0]
+    if command == "--help" || command == "help" { return .Help }
+    if command == "--version" {
+        if arguments.len != 1 { fail .InvalidArguments }
+        return .Version
+    }
+
+    let words: Vec<str> = []
+    for i in 1..arguments.len {
+        words.push(arguments[i].clone())
+    }
+
+    let socket_path = TagDaemon.default_socket_path()
+    if find_flag(words, "--socket") is .Some(idx) {
+        if idx + 1 >= words.len() { fail .InvalidArguments }
+        socket_path = expand_tilde(words[idx + 1])
+        remove_pair(mut words, idx)
+    }
+
+    if command == "daemon" {
+        if !words.is_empty() { fail .InvalidArguments }
+        return .Daemon { socket_path }
+    }
+
+    let window_id: Option<u32> = .None
+    if find_flag(words, "--window") is .Some(idx) {
+        if idx + 1 >= words.len() { fail .InvalidArguments }
+        let .Some(parsed) = parse_positive_u32(words[idx + 1]) else { fail .InvalidArguments }
+        window_id = .Some(parsed)
+        remove_pair(mut words, idx)
+    }
+
+    let request = match command {
+        "query" | "subscribe" | "restore" | "stop" => {
+            if !words.is_empty() || window_id.is_some() { fail .InvalidArguments }
+            ipc.message.ControlRequest { command: command.clone() }
+        }
+        "view" => {
+            if words.is_empty() || window_id.is_some() { fail .InvalidArguments }
+            ipc.message.ControlRequest { command: "view", arguments: move words }
+        }
+        "view-toggle" => {
+            if words.len() != 1 || window_id.is_some() { fail .InvalidArguments }
+            ipc.message.ControlRequest { command: "view-toggle", arguments: move words }
+        }
+        "window" => {
+            if words.is_empty() { fail .InvalidArguments }
+            let action = words[0].clone()
+            if action != "set" && action != "add" && action != "remove" { fail .InvalidArguments }
+            let tags: Vec<str> = []
+            for i in 1..words.len() {
+                tags.push(words[i].clone())
+            }
+            if tags.is_empty() || (action != "set" && tags.len() != 1) { fail .InvalidArguments }
+            let val: Option<std.json.Value> = if window_id is .Some(id) {
+                .Some(std.json.Value.from_u64(id.to_u64()))
+            } else {
+                .None
+            }
+            ipc.message.ControlRequest {
+                command: "window-$action"
+                arguments: move tags
+                value: move val
+            }
+        }
+        _ => fail .InvalidArguments
+    }
+
+    .Client { request: move request, socket_path }
+}
+
+/// Formats a `std.json.Value` with sorted object keys: compact single-line for streaming
+/// (`subscribe`), or 2-space pretty-printed JSON for one-shot commands.
+pub fn format_json_output(value: std.json.Value, streaming: bool) -> str {
+    let sorted = sort_json_value(value)
+    let compact = std.json.encode<std.json.Value>(sorted)
+    if streaming {
+        compact
+    } else {
+        try { std.json.format_pretty(compact)? } catch { std.json.Bad { .. } => compact }
+    }
+}
+
+/// Recursively sorts object keys lexicographically so output is deterministic.
+pub fn sort_json_value(value: std.json.Value) -> std.json.Value {
+    match value {
+        .Null => .Null
+        .Bool { value: b } => .Bool { value: b }
+        .Number { value: n } => .Number { value: n.clone() }
+        .Str { value: s } => .Str { value: s.clone() }
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                out.push(sort_json_value(items[i].clone()))
+            }
+            .List { items: out.items }
+        }
+        .Object { keys, values } => {
+            let count = keys.len()
+            let indices: Vec<u64> = []
+            for i in 0..count {
+                indices.push(i)
+            }
+            indices.sort_by { a, b => keys[a].cmp(keys[b]) }
+            let obj = std.json.object()
+            for idx in indices {
+                if idx < values.len() {
+                    obj.push(keys[idx].clone(), sort_json_value(values[idx].clone()))
+                }
+            }
+            obj.finish()
+        }
+    }
+}
+
+priv fn find_flag(words: [str], flag: str) -> Option<u64> {
+    for i in 0..words.len {
+        if words[i] == flag { return .Some(i) }
+    }
+    .None
+}
+
+priv fn remove_pair(mut words: Vec<str>, idx: u64) {
+    let kept: Vec<str> = []
+    for i in 0..words.len() {
+        if i != idx && i != idx + 1 {
+            kept.push(words[i].clone())
+        }
+    }
+    words = move kept
+}
+
+priv fn parse_positive_u32(text: str) -> Option<u32> {
+    if text.is_empty() { return .None }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    let parsed = try { std.num.parse_u64(text)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    if parsed == 0 || parsed > std.u32.MAX.to_u64() { return .None }
+    .Some(parsed.to_u32())
+}

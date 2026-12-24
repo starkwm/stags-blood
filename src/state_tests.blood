@@ -1,0 +1,74 @@
+/// Unit tests for `TagState`.
+namespace stags
+
+test "adopt assigns the primary tag and preserves existing tags" {
+    let state = TagState.new()
+    state.set_view(tag_set(["work", "chat"]), .Some("work"))?
+    let window = WindowKey { pid: 10, id: 20 }
+    state.adopt(window)
+    assert state.tags_for(window) == .Some(tag_set(["work"]))
+
+    // Changing primary tag does not overwrite an already-adopted window.
+    state.set_view(tag_set(["chat"]), .Some("chat"))?
+    state.adopt(window)
+    assert state.tags_for(window) == .Some(tag_set(["work"]))
+}
+
+test "is_visible matches any active tag" {
+    let state = TagState.new()
+    let window = WindowKey { pid: 10, id: 20 }
+    state.adopt(window)
+    state.set_tags(tag_set(["work", "chat"]), window)?
+    state.set_view(tag_set(["chat", "other"]), .None)?
+    assert state.is_visible(window)
+    assert state.primary_tag == "chat"
+
+    state.set_view(tag_set(["other"]), .None)?
+    assert !state.is_visible(window)
+}
+
+test "toggle_view keeps one visible tag and updates primary when hidden" {
+    let state = TagState.new()
+    assert (try state.toggle_view("1")) is .Err(.LastVisibleTag)
+
+    state.toggle_view("chat")?
+    assert state.active_tags == tag_set(["1", "chat"])
+    assert state.known_tags == tag_set(["1", "chat"])
+
+    state.toggle_view("1")?
+    assert state.active_tags == tag_set(["chat"])
+    assert state.primary_tag == "chat"
+}
+
+test "remove_tag keeps one window tag and ignores absent tags" {
+    let state = TagState.new()
+    let window = WindowKey { pid: 10, id: 20 }
+    state.adopt(window)
+    assert (try state.remove_tag("1", window)) is .Err(.LastWindowTag)
+
+    // Removing a tag not on the window is a no-op.
+    state.remove_tag("missing", window)?
+    assert state.tags_for(window) == .Some(tag_set(["1"]))
+
+    state.add_tag("chat", window)?
+    state.remove_tag("1", window)?
+    assert state.tags_for(window) == .Some(tag_set(["chat"]))
+}
+
+test "validation rejects empty sets, blank names, unknown windows, and invalid primary" {
+    let state = TagState.new()
+    let unknown = WindowKey { pid: 1, id: 2 }
+
+    assert (try state.set_view(tag_set([]), .None)) is .Err(.EmptyTags)
+    assert (try state.set_view(tag_set(["  \t\n "]), .None)) is .Err(.EmptyTagName)
+    assert (try state.set_view(tag_set(["work"]), .Some("other"))) is .Err(.EmptyTagName)
+    assert (try state.toggle_view(" ")) is .Err(.EmptyTagName)
+    assert (try state.set_tags(tag_set(["work"]), unknown)) is .Err(.UnknownWindow)
+    assert (try state.add_tag("work", unknown)) is .Err(.UnknownWindow)
+    assert (try state.remove_tag("work", unknown)) is .Err(.UnknownWindow)
+
+    state.adopt(unknown)
+    state.forget(unknown)
+    assert state.tags_for(unknown) is .None
+    assert !state.is_visible(unknown)
+}

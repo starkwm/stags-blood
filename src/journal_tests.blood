@@ -1,0 +1,83 @@
+/// Unit tests for `ParkingJournal`.
+namespace stags
+
+test "record survives reload and remove on MemFs with deterministic sorted JSON" {
+    provide { std.sys.MemFs } {
+        let path = "/state/stags/parking.json"
+        let key_b = WindowKey { pid: 20, id: 5 }
+        let key_a = WindowKey { pid: 10, id: 20 }
+        let frame_a = WindowFrame.from_rect(macos.Rect { x: 100.0, y: 50.0, width: 500.0, height: 400.0 })
+        let frame_b = WindowFrame.from_rect(macos.Rect { x: 10.0, y: 20.0, width: 300.0, height: 200.0 })
+
+        let journal = ParkingJournal.open(path)?
+        assert journal.entries.len() == 0
+        journal.record(frame_b, key_b, "org.example.Second")?
+        journal.record(frame_a, key_a, "org.example.First")?
+
+        let reloaded = ParkingJournal.open(path)?
+        assert reloaded.entries.lookup(key_a) == .Some(ParkingEntry {
+            bundle_id: "org.example.First"
+            original_frame: frame_a
+            window: key_a
+        })
+        assert reloaded.entries.lookup(key_b) == .Some(ParkingEntry {
+            bundle_id: "org.example.Second"
+            original_frame: frame_b
+            window: key_b
+        })
+
+        // Verify entries are sorted by (pid, id) and pretty-printed with Swift-compatible keys.
+        let raw = std.sys.Fs.read_text(path)?
+        assert raw.contains("\"bundleID\": \"org.example.First\"")
+        assert raw.contains("\"originalFrame\"")
+        assert raw.find("org.example.First")? < raw.find("org.example.Second")?
+
+        reloaded.remove(key_a)?
+        reloaded.remove(key_b)?
+        assert ParkingJournal.open(path)?.entries.len() == 0
+    }
+}
+
+test "record rolls back in-memory state when atomic save fails" {
+    provide { std.sys.MemFs } {
+        // Place a regular file at the parent path so make_dir_all fails.
+        std.sys.write_text("/blocked", "file")?
+        let path = "/blocked/stags/parking.json"
+        let journal = ParkingJournal.open(path)?
+        let key = WindowKey { pid: 10, id: 20 }
+        let frame = WindowFrame.from_rect(macos.Rect { x: 1.0, y: 2.0, width: 100.0, height: 80.0 })
+
+        assert (try journal.record(frame, key, "org.example.App")) is .Err(.Io(_))
+        assert journal.entries.len() == 0
+    }
+}
+
+test "default_path honors XDG_STATE_HOME with tilde expansion and HOME fallback" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/Users/tester")
+        assert ParkingJournal.default_path() == "/Users/tester/.local/state/stags/parking.json"
+
+        std.sys.Env.Test.set("XDG_STATE_HOME", "~/custom-state")
+        assert ParkingJournal.default_path() == "/Users/tester/custom-state/stags/parking.json"
+
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/var/state")
+        assert ParkingJournal.default_path() == "/var/state/stags/parking.json"
+    }
+}
+
+test "atomic save round-trips on the real filesystem via TempDir" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("stags-journal-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let path = std.path.join(dir.path(), "nested/parking.json")
+        let key = WindowKey { pid: 42, id: 99 }
+        let frame = WindowFrame.from_rect(macos.Rect { x: 100.0, y: 50.0, width: 500.0, height: 400.0 })
+
+        let journal = ParkingJournal.open(path)?
+        journal.record(frame, key, "org.example.App")?
+        let reloaded = ParkingJournal.open(path)?
+        assert reloaded.entries.get(key)?.original_frame == frame
+        reloaded.remove(key)?
+        assert ParkingJournal.open(path)?.entries.len() == 0
+    }
+}

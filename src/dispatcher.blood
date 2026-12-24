@@ -1,0 +1,751 @@
+/// Command dispatch, window discovery, parking/restoration reconciliation, and JSON snapshots.
+namespace stags
+
+/// Daemon-level errors matching Swift `DaemonError`.
+@derive(Copy, Eq, Show)
+pub enum DaemonError {
+    AccessibilityPermission
+    ActiveSpaceUnavailable
+    InvalidArguments
+    NoFocusedWindow
+    UnknownCommand
+}
+
+/// Human-readable description matching Swift `DaemonError`.
+pub fn DaemonError.message(e: DaemonError) -> str {
+    match e {
+        .AccessibilityPermission => "Grant Accessibility permission to stags before starting."
+        .ActiveSpaceUnavailable => "The active macOS Space is unavailable. Retry the command."
+        .InvalidArguments => "Invalid command arguments."
+        .NoFocusedWindow => "No focused window was found. Use --window <id>."
+        .UnknownCommand => "Unknown command."
+    }
+}
+
+/// Action returned by `TagCommandDispatcher.dispatch`.
+@derive(Eq)
+pub enum TagCommandResult {
+    Reply(ipc.message.ControlResponse)
+    Subscribe(ipc.message.ControlResponse)
+    Shutdown(ipc.message.ControlResponse)
+}
+
+/// Cached window metadata from the latest Accessibility discovery pass.
+@derive(Eq, Show)
+priv struct TrackedWindow {
+    key: WindowKey
+    bundle_id: str
+    app_name: str
+    is_minimized: bool
+    is_fullscreen: bool
+}
+
+/// Internal error type unifying `DaemonError` and `TagError` during dispatch.
+@derive(Copy, Eq, Show)
+priv enum DispatchError {
+    Daemon(DaemonError)
+    Tag(TagError)
+}
+
+priv fn DispatchError.message(e: DispatchError) -> str {
+    match e {
+        .Daemon(d) => d.message()
+        .Tag(t) => t.message()
+    }
+}
+
+/// Returns whether `window_id` belongs to `active_space` according to SkyLight.
+pub fn belongs_to_active_space(
+    window_id: u32,
+    active_space: skylight.types.SpaceId,
+) -> bool needs { skylight.spaces.Spaces } {
+    try {
+        skylight.spaces.Spaces.space_ids(window_id)?.contains(active_space)
+    } catch {
+        skylight.error.Error.FrameworkUnavailable(_)
+        | skylight.error.Error.SymbolUnavailable(_)
+        | skylight.error.Error.ConnectionUnavailable
+        | skylight.error.Error.QueryFailed(_)
+        | skylight.error.Error.MalformedResponse(_)
+        | skylight.error.Error.InvalidArgument(_) => false
+    }
+}
+
+/// Single-threaded window tagging state machine driven by `stark-blood` macOS/SkyLight services.
+pub struct TagCommandDispatcher {
+    pub state: TagState
+    pub journal: ParkingJournal
+    priv windows: Map<WindowKey, TrackedWindow>
+    priv active_window_keys: Set<WindowKey>
+    priv active_space_id: Option<skylight.types.SpaceId>
+    priv missing_polls: Map<WindowKey, u64>
+    priv errors: Map<WindowKey, str>
+    priv recovery_keys: Set<WindowKey>
+    priv last_published: Option<std.json.Value>
+    priv pending_change: Option<ipc.message.ControlResponse>
+}
+
+/// Creates a dispatcher initialized with `journal`, marking any persisted entries for recovery.
+pub fn TagCommandDispatcher.new(move journal: ParkingJournal) -> TagCommandDispatcher {
+    let recovery_keys = Set.new<WindowKey>()
+    journal.entries.for_each { key, _ =>
+        let _ = recovery_keys.insert(key)
+    }
+    TagCommandDispatcher {
+        state: TagState.new()
+        journal: move journal
+        windows: Map.new<WindowKey, TrackedWindow>()
+        active_window_keys: Set.new<WindowKey>()
+        active_space_id: .None
+        missing_polls: Map.new<WindowKey, u64>()
+        errors: Map.new<WindowKey, str>()
+        recovery_keys: move recovery_keys
+        last_published: .None
+        pending_change: .None
+    }
+}
+
+/// Takes any snapshot broadcast queued since the previous call.
+pub fn TagCommandDispatcher.take_change(mut d: TagCommandDispatcher) -> Option<ipc.message.ControlResponse> {
+    std.mem.replace(mut d.pending_change, .None)
+}
+
+/// Handles one `ControlRequest` and returns whether to reply, subscribe, or shut down.
+pub fn TagCommandDispatcher.dispatch(
+    mut d: TagCommandDispatcher,
+    request: ipc.message.ControlRequest,
+) -> TagCommandResult needs {
+    skylight.spaces.Spaces,
+    macos.ax.Accessibility,
+    macos.displays.Displays,
+    macos.windows.Windows,
+    macos.apps.Apps,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    try {
+        d.dispatch_inner(request)?
+    } catch {
+        err => .Reply(ipc.message.ControlResponse.failure(err.message()))
+    }
+}
+
+priv fn TagCommandDispatcher.dispatch_inner(
+    mut d: TagCommandDispatcher,
+    request: ipc.message.ControlRequest,
+) -> TagCommandResult needs {
+    skylight.spaces.Spaces,
+    macos.ax.Accessibility,
+    macos.displays.Displays,
+    macos.windows.Windows,
+    macos.apps.Apps,
+    std.sys.Fs,
+    std.sys.Process,
+} fails { DispatchError } {
+    d.refresh_active_space()
+    if requires_active_space(request.command) && d.active_space_id.is_none() {
+        fail .Daemon(.ActiveSpaceUnavailable)
+    }
+    match request.command {
+        "query" => .Reply(ipc.message.ControlResponse.with_value(d.snapshot()))
+        "subscribe" => .Subscribe(ipc.message.ControlResponse.with_value(d.snapshot()))
+        "view" => {
+            let primary: Option<str> = if request.arguments.len() > 0 {
+                .Some(request.arguments[0].clone())
+            } else {
+                .None
+            }
+            try { d.state.set_view(tag_set(request.arguments), primary)? } catch { e => fail .Tag(e) }
+            .Reply(d.reconcile_response())
+        }
+        "view-toggle" => {
+            if request.arguments.len() != 1 { fail .Daemon(.InvalidArguments) }
+            try { d.state.toggle_view(request.arguments[0])? } catch { e => fail .Tag(e) }
+            .Reply(d.reconcile_response())
+        }
+        "window-set" => {
+            let key = d.selected_window(request)?
+            try { d.state.set_tags(tag_set(request.arguments), key)? } catch { e => fail .Tag(e) }
+            .Reply(d.reconcile_response())
+        }
+        "window-add" => {
+            if request.arguments.len() != 1 { fail .Daemon(.InvalidArguments) }
+            let key = d.selected_window(request)?
+            try { d.state.add_tag(request.arguments[0], key)? } catch { e => fail .Tag(e) }
+            .Reply(d.reconcile_response())
+        }
+        "window-remove" => {
+            if request.arguments.len() != 1 { fail .Daemon(.InvalidArguments) }
+            let key = d.selected_window(request)?
+            try { d.state.remove_tag(request.arguments[0], key)? } catch { e => fail .Tag(e) }
+            .Reply(d.reconcile_response())
+        }
+        "restore" => {
+            try { d.state.set_view(d.state.known_tags.clone(), .None)? } catch { e => fail .Tag(e) }
+            let failures = d.restore_all()
+            d.publish_if_changed()
+            .Reply(d.response_for(failures))
+        }
+        "stop" => {
+            let result = d.response_for(d.restore_all())
+            if result.ok { .Shutdown(result) } else { .Reply(result) }
+        }
+        _ => fail .Daemon(.UnknownCommand)
+    }
+}
+
+priv fn requires_active_space(command: str) -> bool {
+    command == "view"
+        || command == "view-toggle"
+        || command == "window-set"
+        || command == "window-add"
+        || command == "window-remove"
+        || command == "restore"
+}
+
+priv fn TagCommandDispatcher.selected_window(
+    d: TagCommandDispatcher,
+    request: ipc.message.ControlRequest,
+) -> WindowKey needs { skylight.spaces.Spaces, macos.ax.Accessibility } fails { DispatchError } {
+    let target_id: Option<u32> = if request.value is .Some(val) && val.is_number() {
+        .Some(parse_window_id_value(val)?)
+    } else {
+        macos.ax.Accessibility.focused_window_id()
+    }
+    let .Some(id) = target_id else { fail .Daemon(.NoFocusedWindow) }
+    let .Some(space_id) = d.active_space_id else { fail .Tag(.UnknownWindow) }
+    let found: Option<WindowKey> = .None
+    for key in d.active_window_keys.items_view() {
+        if key.id == id {
+            found = .Some(key)
+            break
+        }
+    }
+    let .Some(key) = found else { fail .Tag(.UnknownWindow) }
+    if !belongs_to_active_space(id, space_id) { fail .Tag(.UnknownWindow) }
+    key
+}
+
+priv fn parse_window_id_value(val: std.json.Value) -> u32 fails { DispatchError } {
+    if val.as_u64() is .Some(n) {
+        if n >= 1 && n <= std.u32.MAX.to_u64() {
+            return n.to_u32()
+        }
+        fail .Daemon(.InvalidArguments)
+    }
+    if val.as_f64() is .Some(f) {
+        if std.f64.is_finite(f) && f >= 1.0 && f <= 4294967295.0 && std.f64.round(f) == f {
+            return f.to_u32()
+        }
+    }
+    fail .Daemon(.InvalidArguments)
+}
+
+/// Discovers windows on the active Space, recovers crashed parking entries, cleans up closed
+/// windows after 3 missing polls, reconciles visibility, and queues a broadcast if state changed.
+pub fn TagCommandDispatcher.poll(mut d: TagCommandDispatcher) needs {
+    skylight.spaces.Spaces,
+    macos.ax.Accessibility,
+    macos.displays.Displays,
+    macos.windows.Windows,
+    macos.apps.Apps,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    d.active_space_id = query_active_space()
+    let .Some(space_id) = d.active_space_id else {
+        d.active_window_keys = Set.new<WindowKey>()
+        d.publish_if_changed()
+        return
+    }
+
+    let discovered = discover_windows(space_id)
+    if query_active_space() != .Some(space_id) {
+        d.active_space_id = .None
+        d.active_window_keys = Set.new<WindowKey>()
+        d.publish_if_changed()
+        return
+    }
+
+    let next_active = Set.new<WindowKey>()
+    discovered.for_each { key, win =>
+        let _ = next_active.insert(key)
+        d.windows.insert(key, win.clone())
+        d.state.adopt(key)
+        let _ = d.missing_polls.remove(key)
+    }
+    d.active_window_keys = move next_active
+
+    let recovery_list = sorted_window_keys(d.recovery_keys)
+    for key in recovery_list {
+        if !d.active_window_keys.contains(key) { continue }
+        let .Some(window) = d.windows.lookup(key) else { continue }
+        let .Some(entry) = d.journal.entries.lookup(key) else { continue }
+        if !belongs_to_active_space(key.id, space_id) { continue }
+        if window.bundle_id != entry.bundle_id {
+            d.errors.insert(key, "Recovery identity no longer matches this window.")
+            continue
+        }
+        if d.restore_window(window, entry.original_frame) {
+            let _ = d.recovery_keys.remove(key)
+        }
+    }
+
+    let live_ids = query_live_window_ids()
+    let known_keys: Vec<WindowKey> = []
+    d.windows.for_each { key, _ =>
+        known_keys.push(key)
+    }
+    for key in known_keys {
+        if discovered.contains(key) { continue }
+        let count = (d.missing_polls.lookup(key) ?? 0) + 1
+        d.missing_polls.insert(key, count)
+        if count < 3 { continue }
+        let still_live = match live_ids {
+            .Some(ids) => ids.contains(key.id)
+            .None => true
+        }
+        if still_live { continue }
+        let _ = d.windows.remove(key)
+        let _ = d.missing_polls.remove(key)
+        d.state.forget(key)
+        let _ = d.errors.remove(key)
+        let _ = d.recovery_keys.remove(key)
+        let _ = remove_journal_quiet(mut d.journal, key)
+    }
+
+    let journal_keys: Vec<WindowKey> = []
+    d.journal.entries.for_each { key, _ =>
+        journal_keys.push(key)
+    }
+    for key in journal_keys {
+        if !macos.apps.Apps.is_running(key.pid) {
+            let _ = d.recovery_keys.remove(key)
+            let _ = remove_journal_quiet(mut d.journal, key)
+        }
+    }
+
+    let _ = d.reconcile()
+    d.publish_if_changed()
+}
+
+/// Attempts to restore every parked window recorded in the journal, returning failure messages.
+pub fn TagCommandDispatcher.restore_all(mut d: TagCommandDispatcher) -> Vec<str> needs {
+    skylight.spaces.Spaces,
+    macos.ax.Accessibility,
+    std.sys.Fs,
+} {
+    if d.journal.entries.len() == 0 { return [] }
+    let .Some(space_id) = d.active_space_id else {
+        return [DaemonError.ActiveSpaceUnavailable.message()]
+    }
+    if query_active_space() != .Some(space_id) {
+        return [DaemonError.ActiveSpaceUnavailable.message()]
+    }
+
+    let entries: Vec<ParkingEntry> = []
+    d.journal.entries.for_each { _, entry =>
+        entries.push(entry.clone())
+    }
+    entries.sort_by { a, b => compare_window_key(a.window, b.window) }
+
+    let failures: Vec<str> = []
+    for entry in entries {
+        let key = entry.window
+        if !d.active_window_keys.contains(key) || !belongs_to_active_space(key.id, space_id) {
+            failures.push("Window ${key.id} is outside the active macOS Space.")
+            continue
+        }
+        let .Some(window) = d.windows.lookup(key) else {
+            failures.push("Window ${key.id} is not accessible.")
+            continue
+        }
+        if window.bundle_id != entry.bundle_id {
+            failures.push("Window ${key.id} no longer matches its recovery record.")
+            continue
+        }
+        if !d.restore_window(window, entry.original_frame) {
+            failures.push("Could not restore window ${key.id}.")
+        }
+    }
+    failures
+}
+
+priv fn TagCommandDispatcher.refresh_active_space(mut d: TagCommandDispatcher) needs {
+    skylight.spaces.Spaces,
+    macos.ax.Accessibility,
+    macos.displays.Displays,
+    macos.windows.Windows,
+    macos.apps.Apps,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    if query_active_space() != d.active_space_id {
+        d.poll()
+    }
+}
+
+priv fn TagCommandDispatcher.reconcile_response(mut d: TagCommandDispatcher) -> ipc.message.ControlResponse needs {
+    skylight.spaces.Spaces,
+    macos.ax.Accessibility,
+    macos.displays.Displays,
+    macos.apps.Apps,
+    std.sys.Fs,
+} {
+    let failures = d.reconcile()
+    if failures.is_empty() { d.focus_visible_window() }
+    d.publish_if_changed()
+    d.response_for(failures)
+}
+
+priv fn TagCommandDispatcher.reconcile(mut d: TagCommandDispatcher) -> Vec<str> needs {
+    skylight.spaces.Spaces,
+    macos.ax.Accessibility,
+    macos.displays.Displays,
+    std.sys.Fs,
+} {
+    let .Some(space_id) = d.active_space_id else {
+        return [DaemonError.ActiveSpaceUnavailable.message()]
+    }
+    if query_active_space() != .Some(space_id) {
+        return [DaemonError.ActiveSpaceUnavailable.message()]
+    }
+
+    let failures: Vec<str> = []
+    let keys = sorted_window_keys(d.active_window_keys)
+    for key in keys {
+        let .Some(window) = d.windows.lookup(key) else { continue }
+        if !belongs_to_active_space(key.id, space_id) { continue }
+        let desired_visible = d.state.is_visible(key)
+        if desired_visible {
+            if d.journal.entries.lookup(key) is .Some(entry) {
+                if entry.bundle_id != window.bundle_id || !d.restore_window(window, entry.original_frame) {
+                    failures.push("Could not restore window ${key.id}.")
+                }
+            }
+        } else if window.is_fullscreen {
+            d.errors.insert(key, "Native fullscreen windows cannot be parked.")
+            failures.push("Native fullscreen window ${key.id} cannot be parked.")
+        } else if !window.is_minimized && !d.is_actually_parked(window) {
+            if !d.park_window(window) {
+                failures.push("Could not park window ${key.id}.")
+            }
+        }
+    }
+    failures
+}
+
+priv fn TagCommandDispatcher.park_window(mut d: TagCommandDispatcher, window: TrackedWindow) -> bool needs {
+    skylight.spaces.Spaces,
+    macos.ax.Accessibility,
+    macos.displays.Displays,
+    std.sys.Fs,
+} {
+    let key = window.key
+    let .Some(current_frame) = macos.ax.Accessibility.window_frame(key.pid, key.id) else {
+        d.errors.insert(key, "Cannot read window frame.")
+        return false
+    }
+    if !current_frame.is_valid() {
+        d.errors.insert(key, "Cannot read window frame.")
+        return false
+    }
+
+    let existing = d.journal.entries.lookup(key)
+    let frame = if existing is .Some(entry) { entry.original_frame.rect() } else { current_frame }
+    if existing is .Some(entry) {
+        if entry.bundle_id != window.bundle_id {
+            d.errors.insert(key, "Recovery identity no longer matches this window.")
+            return false
+        }
+    }
+
+    let screens = macos.displays.Displays.screen_frames()
+    let .Some(display) = best_display_for_frame(frame, screens) else {
+        d.errors.insert(key, "No display is available.")
+        return false
+    }
+    let pos = ParkingGeometry.position(frame, display, screens)
+
+    if existing.is_none() {
+        try {
+            d.journal.record(WindowFrame.from_rect(frame), key, window.bundle_id)?
+        } catch {
+            err => {
+                d.errors.insert(key, "Could not record original frame: ${err.message()}")
+                return false
+            }
+        }
+    }
+
+    let .Some(space_id) = d.active_space_id else {
+        d.errors.insert(key, DaemonError.ActiveSpaceUnavailable.message())
+        return false
+    }
+    if query_active_space() != .Some(space_id) {
+        d.errors.insert(key, DaemonError.ActiveSpaceUnavailable.message())
+        return false
+    }
+
+    if !macos.ax.Accessibility.move_window(key.pid, key.id, pos) {
+        d.errors.insert(key, "Accessibility refused the parking move.")
+        return false
+    }
+    let .Some(actual) = macos.ax.Accessibility.window_frame(key.pid, key.id) else {
+        d.errors.insert(key, "Accessibility refused the parking move.")
+        return false
+    }
+    let visible = ParkingGeometry.visible_area(actual, screens)
+    if visible > std.f64.max(actual.width, actual.height) * 2.0 {
+        d.errors.insert(key, "The app kept the window on screen.")
+        return false
+    }
+    let _ = d.errors.remove(key)
+    true
+}
+
+priv fn TagCommandDispatcher.restore_window(
+    mut d: TagCommandDispatcher,
+    window: TrackedWindow,
+    frame: WindowFrame,
+) -> bool needs { skylight.spaces.Spaces, macos.ax.Accessibility, std.sys.Fs } {
+    let key = window.key
+    let .Some(space_id) = d.active_space_id else {
+        d.errors.insert(key, DaemonError.ActiveSpaceUnavailable.message())
+        return false
+    }
+    if query_active_space() != .Some(space_id) {
+        d.errors.insert(key, DaemonError.ActiveSpaceUnavailable.message())
+        return false
+    }
+
+    if !macos.ax.Accessibility.move_window(key.pid, key.id, frame.rect().origin()) {
+        d.errors.insert(key, "Could not restore the original window position.")
+        return false
+    }
+    let .Some(actual) = macos.ax.Accessibility.window_frame(key.pid, key.id) else {
+        d.errors.insert(key, "Could not restore the original window position.")
+        return false
+    }
+    if std.f64.abs(actual.x - frame.x) > 4.0 || std.f64.abs(actual.y - frame.y) > 4.0 {
+        d.errors.insert(key, "Could not restore the original window position.")
+        return false
+    }
+
+    try {
+        d.journal.remove(key)?
+    } catch {
+        JournalError.Io(_) | JournalError.Decode(_) => {
+            d.errors.insert(key, "Window moved back, but the recovery journal could not be updated.")
+            return false
+        }
+    }
+    let _ = d.errors.remove(key)
+    true
+}
+
+priv fn TagCommandDispatcher.is_actually_parked(
+    d: TagCommandDispatcher,
+    window: TrackedWindow,
+) -> bool needs { macos.ax.Accessibility, macos.displays.Displays } {
+    if !d.journal.entries.contains(window.key) { return false }
+    let .Some(frame) = macos.ax.Accessibility.window_frame(window.key.pid, window.key.id) else {
+        return false
+    }
+    ParkingGeometry.visible_area(frame, macos.displays.Displays.screen_frames())
+        <= std.f64.max(frame.width, frame.height) * 2.0
+}
+
+priv fn TagCommandDispatcher.focus_visible_window(d: TagCommandDispatcher) needs {
+    skylight.spaces.Spaces,
+    macos.ax.Accessibility,
+    macos.apps.Apps,
+} {
+    let .Some(space_id) = d.active_space_id else { return }
+    if query_active_space() != .Some(space_id) { return }
+    if macos.ax.Accessibility.focused_window_id() is .Some(focused_id) {
+        for key in d.active_window_keys.items_view() {
+            if key.id == focused_id && d.state.is_visible(key) { return }
+        }
+    }
+    let keys = sorted_window_keys(d.active_window_keys)
+    for key in keys {
+        let .Some(window) = d.windows.lookup(key) else { continue }
+        if d.state.is_visible(key) && !window.is_minimized && belongs_to_active_space(key.id, space_id) {
+            let _ = macos.apps.Apps.activate(key.pid)
+            let _ = macos.ax.Accessibility.raise_window(key.pid, key.id)
+            return
+        }
+    }
+}
+
+/// Produces the wire-compatible JSON snapshot of active tags, known tags, and active-Space windows.
+pub fn TagCommandDispatcher.snapshot(d: TagCommandDispatcher) -> std.json.Value needs {
+    macos.ax.Accessibility,
+    macos.displays.Displays,
+} {
+    let active_windows: Vec<TrackedWindow> = []
+    for key in d.active_window_keys.items_view() {
+        if d.windows.lookup(key) is .Some(win) {
+            active_windows.push(win)
+        }
+    }
+    active_windows.sort_by { a, b =>
+        if a.key.id < b.key.id { .Less } else if a.key.id > b.key.id { .Greater } else { .Equal }
+    }
+
+    let window_values: Vec<std.json.Value> = []
+    for window in active_windows {
+        let key = window.key
+        let obj = std.json.object()
+        obj.push("app", .Str { value: window.app_name.clone() })
+        obj.push("bundleId", .Str { value: window.bundle_id.clone() })
+        obj.push("desiredVisible", .Bool { value: d.state.is_visible(key) })
+        if d.errors.lookup(key) is .Some(err) {
+            obj.push("error", .Str { value: err })
+        }
+        if macos.ax.Accessibility.window_frame(key.pid, key.id) is .Some(frame) {
+            let frame_obj = std.json.object()
+            frame_obj.push("height", std.json.Value.from_f64(frame.height))
+            frame_obj.push("width", std.json.Value.from_f64(frame.width))
+            frame_obj.push("x", std.json.Value.from_f64(frame.x))
+            frame_obj.push("y", std.json.Value.from_f64(frame.y))
+            obj.push("frame", frame_obj.finish())
+        }
+        obj.push("id", std.json.Value.from_u64(key.id.to_u64()))
+        obj.push("minimized", .Bool { value: window.is_minimized })
+        obj.push("nativeFullscreen", .Bool { value: window.is_fullscreen })
+        obj.push("parked", .Bool { value: d.is_actually_parked(window) })
+        obj.push("parkingRecorded", .Bool { value: d.journal.entries.contains(key) })
+        obj.push("pid", std.json.Value.from_i64(key.pid.to_i64()))
+        let win_tags = match d.state.tags_for(key) {
+            .Some(ts) => sorted_tags(ts)
+            .None => []
+        }
+        obj.push("tags", string_list_json(win_tags))
+        window_values.push(obj.finish())
+    }
+
+    let root = std.json.object()
+    root.push("activeTags", string_list_json(sorted_tags(d.state.active_tags)))
+    root.push("primaryTag", .Str { value: d.state.primary_tag.clone() })
+    root.push("tags", string_list_json(sorted_tags(d.state.known_tags)))
+    root.push("windows", std.json.Value.List { items: window_values.items })
+    root.finish()
+}
+
+priv fn TagCommandDispatcher.response_for(
+    d: TagCommandDispatcher,
+    failures: Vec<str>,
+) -> ipc.message.ControlResponse needs { macos.ax.Accessibility, macos.displays.Displays } {
+    ipc.message.ControlResponse {
+        ok: failures.is_empty()
+        value: .Some(d.snapshot())
+        error: if failures.is_empty() { .None } else { .Some(std.text.join(failures, " ")) }
+    }
+}
+
+priv fn TagCommandDispatcher.publish_if_changed(mut d: TagCommandDispatcher) needs {
+    macos.ax.Accessibility,
+    macos.displays.Displays,
+} {
+    let value = d.snapshot()
+    if d.last_published == .Some(value.clone()) { return }
+    d.last_published = .Some(value.clone())
+    d.pending_change = .Some(ipc.message.ControlResponse.with_value(move value))
+}
+
+priv fn query_active_space() -> Option<skylight.types.SpaceId> needs { skylight.spaces.Spaces } {
+    try {
+        skylight.spaces.Spaces.active_space()?
+    } catch {
+        skylight.error.Error.FrameworkUnavailable(_)
+        | skylight.error.Error.SymbolUnavailable(_)
+        | skylight.error.Error.ConnectionUnavailable
+        | skylight.error.Error.QueryFailed(_)
+        | skylight.error.Error.MalformedResponse(_)
+        | skylight.error.Error.InvalidArgument(_) => .None
+    }
+}
+
+priv fn discover_windows(
+    active_space: skylight.types.SpaceId,
+) -> Map<WindowKey, TrackedWindow> needs {
+    skylight.spaces.Spaces,
+    macos.ax.Accessibility,
+    macos.apps.Apps,
+    std.sys.Process,
+} {
+    let result = Map.new<WindowKey, TrackedWindow>()
+    let self_pid = std.sys.Process.pid().to_i32()
+    for app in macos.apps.Apps.running() {
+        if app.pid == self_pid || app.kind != .Regular { continue }
+        let bundle_id = app.bundle_id ?? ""
+        for w in macos.ax.Accessibility.app_windows(app.pid) {
+            if w.id == 0 || !w.frame.is_valid() { continue }
+            if !belongs_to_active_space(w.id, active_space) { continue }
+            let key = WindowKey { pid: app.pid, id: w.id }
+            result.insert(
+                key,
+                TrackedWindow {
+                    key
+                    bundle_id: bundle_id.clone()
+                    app_name: app.name.clone()
+                    is_minimized: w.is_minimized
+                    is_fullscreen: w.is_fullscreen
+                },
+            )
+        }
+    }
+    result
+}
+
+priv fn query_live_window_ids() -> Option<Set<u32>> needs { macos.windows.Windows } {
+    let .Some(list) = macos.windows.Windows.window_list(false, false) else { return .None }
+    let ids = Set.new<u32>()
+    for item in list {
+        let _ = ids.insert(item.id)
+    }
+    .Some(move ids)
+}
+
+priv fn best_display_for_frame(frame: macos.Rect, screens: [macos.Rect]) -> Option<macos.Rect> {
+    if screens.len == 0 { return .None }
+    let best = screens[0]
+    let best_area = ParkingGeometry.visible_area(frame, [best])
+    for i in 1..screens.len {
+        let candidate = screens[i]
+        let area = ParkingGeometry.visible_area(frame, [candidate])
+        if area > best_area {
+            best = candidate
+            best_area = area
+        }
+    }
+    .Some(best)
+}
+
+priv fn sorted_window_keys(keys: Set<WindowKey>) -> Vec<WindowKey> {
+    let out: Vec<WindowKey> = []
+    for k in keys.items_view() {
+        out.push(k)
+    }
+    out.sort_by { a, b => compare_window_key(a, b) }
+    out
+}
+
+priv fn string_list_json(items: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for item in items {
+        out.push(.Str { value: item.clone() })
+    }
+    std.json.Value.List { items: out.items }
+}
+
+priv fn remove_journal_quiet(mut journal: ParkingJournal, key: WindowKey) -> bool needs { std.sys.Fs } {
+    try {
+        journal.remove(key)?
+        true
+    } catch {
+        JournalError.Io(_) | JournalError.Decode(_) => false
+    }
+}

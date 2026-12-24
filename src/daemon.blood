@@ -1,0 +1,397 @@
+/// Single-threaded daemon coordinating the control socket, POSIX signals, and 1-second poll timer.
+namespace stags
+
+priv const POLL_TIMER_ID: u64 = 1
+priv const IPC_TIMER_ID: u64 = 2
+pub const POLL_INTERVAL_NS: u64 = 1_000_000_000
+
+/// Errors opening or running `TagDaemon`.
+@derive(Eq, Show)
+pub enum TagDaemonError {
+    Daemon(DaemonError)
+    Journal(JournalError)
+    Ipc(ipc.Error)
+    Loop(macos.loop.Error)
+    Signal(std.sys.IoError)
+}
+
+/// Human-readable description of a daemon startup or runtime error.
+pub fn TagDaemonError.message(e: TagDaemonError) -> str {
+    match e {
+        .Daemon(d) => d.message()
+        .Journal(j) => j.message()
+        .Ipc(i) => i.message()
+        .Loop(l) => match l {
+            .NotMainThread => "stags must run on the main thread."
+            .AlreadyOpen => "Another main loop is already open."
+            .WatchFailed => "Failed to watch event loop descriptor."
+            .LoopFailed => "The main run loop ended unexpectedly."
+        }
+        .Signal(io) => io_error_message(io)
+    }
+}
+
+/// Running daemon state owning the `MainLoop`, `ControlSocket`, and `SignalWatcher` handles.
+/// Must be closed with `TagDaemon.close(move daemon)`.
+pub linear struct TagDaemon {
+    pub dispatcher: TagCommandDispatcher
+    priv socket: ipc.service.Socket
+    priv signals: std.sys.SignalWatcher
+    priv loop_handle: macos.loop.Loop
+    priv ipc_fd: Option<i32>
+    priv sig_fd: Option<i32>
+    priv is_stopping: bool
+    priv stopped: bool
+}
+
+/// Default control socket path: `~/.config/stags/control.sock`.
+pub fn TagDaemon.default_socket_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() {
+        ".config/stags/control.sock"
+    } else {
+        std.path.join(home, ".config/stags/control.sock")
+    }
+}
+
+/// Checks Accessibility permission, starts the daemon, and runs its loop until shutdown.
+pub fn TagDaemon.run(socket_path: str, journal_path: str) needs {
+    macos.loop.MainLoop,
+    macos.ax.Accessibility,
+    macos.displays.Displays,
+    macos.windows.Windows,
+    macos.apps.Apps,
+    skylight.spaces.Spaces,
+    ipc.service.ControlSocket,
+    std.sys.Signals,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+} fails { TagDaemonError } {
+    if !macos.ax.Accessibility.is_trusted(true) {
+        fail .Daemon(.AccessibilityPermission)
+    }
+    let daemon = TagDaemon.start(socket_path, journal_path)?
+    defer TagDaemon.close(move daemon)
+    daemon.run_loop()?
+}
+
+/// Starts the daemon without prompting for Accessibility trust (used by `run` and tests).
+pub fn TagDaemon.start(socket_path: str, journal_path: str) -> TagDaemon needs {
+    macos.loop.MainLoop,
+    macos.ax.Accessibility,
+    macos.displays.Displays,
+    macos.windows.Windows,
+    macos.apps.Apps,
+    skylight.spaces.Spaces,
+    ipc.service.ControlSocket,
+    std.sys.Signals,
+    std.sys.Fs,
+    std.sys.Process,
+} fails { TagDaemonError } {
+    let journal = try { ParkingJournal.open(journal_path)? } catch { e => fail .Journal(e) }
+    let dispatcher = TagCommandDispatcher.new(move journal)
+    let loop_handle = try { macos.loop.MainLoop.open()? } catch { e => fail .Loop(e) }
+
+    let socket_res = try ipc.service.ControlSocket.open(ipc.server.Config {
+        path: socket_path.clone()
+        service_name: "stags"
+    })
+    let socket = match move socket_res {
+        .Ok(s) => s
+        .Err(e) => {
+            macos.loop.MainLoop.close(move loop_handle)
+            fail .Ipc(e)
+        }
+    }
+
+    let signals_res = try std.sys.Signals.open([.Int, .Term])
+    let signals = match move signals_res {
+        .Ok(w) => w
+        .Err(e) => {
+            ipc.service.ControlSocket.close(move socket)
+            macos.loop.MainLoop.close(move loop_handle)
+            fail .Signal(e)
+        }
+    }
+
+    let ipc_fd = ipc.service.ControlSocket.poll_fd(socket)
+    if ipc_fd is .Some(fd) {
+        if (try macos.loop.MainLoop.watch(loop_handle, fd)) is .Err(e) {
+            close_signals_quiet(move signals)
+            ipc.service.ControlSocket.close(move socket)
+            macos.loop.MainLoop.close(move loop_handle)
+            fail .Loop(e)
+        }
+    }
+
+    let sig_fd: Option<i32> = if std.sys.Signals.poll_fd(signals) is .Some(bfd) {
+        .Some(bfd.raw_fd())
+    } else {
+        .None
+    }
+    if sig_fd is .Some(fd) {
+        if (try macos.loop.MainLoop.watch(loop_handle, fd)) is .Err(e) {
+            if ipc_fd is .Some(ifd) { macos.loop.MainLoop.unwatch(loop_handle, ifd) }
+            close_signals_quiet(move signals)
+            ipc.service.ControlSocket.close(move socket)
+            macos.loop.MainLoop.close(move loop_handle)
+            fail .Loop(e)
+        }
+    }
+
+    dispatcher.poll()
+    let _ = dispatcher.take_change()
+    macos.loop.MainLoop.after(loop_handle, POLL_TIMER_ID, POLL_INTERVAL_NS)
+
+    let daemon = TagDaemon {
+        dispatcher: move dispatcher
+        socket: move socket
+        signals: move signals
+        loop_handle: move loop_handle
+        ipc_fd
+        sig_fd
+        is_stopping: false
+        stopped: false
+    }
+    daemon.sync_ipc_timer()
+    daemon
+}
+
+/// Returns whether the daemon has finished shutting down.
+fn TagDaemon.is_stopped(d: TagDaemon) -> bool {
+    d.stopped
+}
+
+/// Processes any immediately ready IPC requests, signals, and queued `MainLoop` events.
+/// Returns `true` while the daemon remains running, or `false` once stopped.
+fn TagDaemon.step(mut d: TagDaemon) -> bool needs {
+    macos.loop.MainLoop,
+    macos.ax.Accessibility,
+    macos.displays.Displays,
+    macos.windows.Windows,
+    macos.apps.Apps,
+    skylight.spaces.Spaces,
+    ipc.service.ControlSocket,
+    std.sys.Signals,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+} fails { TagDaemonError } {
+    if d.stopped { return false }
+    d.drain_ipc()?
+    d.drain_signals()?
+    while !d.is_stopped() {
+        let ev = try { macos.loop.MainLoop.next(d.loop_handle, .Some(0))? } catch { e => fail .Loop(e) }
+        let .Some(event) = ev else { break }
+        d.handle_loop_event(event)?
+    }
+    if !d.stopped {
+        d.drain_ipc()?
+        d.drain_signals()?
+        d.sync_ipc_timer()
+    }
+    !d.stopped
+}
+
+/// Runs the main event loop until a `stop` command completes or a signal restores all windows.
+pub fn TagDaemon.run_loop(mut d: TagDaemon) needs {
+    macos.loop.MainLoop,
+    macos.ax.Accessibility,
+    macos.displays.Displays,
+    macos.windows.Windows,
+    macos.apps.Apps,
+    skylight.spaces.Spaces,
+    ipc.service.ControlSocket,
+    std.sys.Signals,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+} fails { TagDaemonError } {
+    if !d.step()? { return }
+    while !d.is_stopped() {
+        d.sync_ipc_timer()
+        let ev = try { macos.loop.MainLoop.next(d.loop_handle, .None)? } catch { e => fail .Loop(e) }
+        match ev {
+            .Some(event) => d.handle_loop_event(event)?
+            .None => {
+                // `macos.fake.Mac` returns `.None` once queued events are exhausted.
+                let _ = d.step()?
+                break
+            }
+        }
+    }
+}
+
+/// Unwatches descriptors, cancels timers, and closes signal, socket, and loop handles in order.
+pub fn TagDaemon.close(move d: TagDaemon) needs {
+    macos.loop.MainLoop,
+    ipc.service.ControlSocket,
+    std.sys.Signals,
+} {
+    let TagDaemon { dispatcher, socket, signals, loop_handle, ipc_fd, sig_fd, is_stopping, stopped } = move d
+    let _ = dispatcher
+    let _ = is_stopping
+    let _ = stopped
+    macos.loop.MainLoop.cancel(loop_handle, POLL_TIMER_ID)
+    macos.loop.MainLoop.cancel(loop_handle, IPC_TIMER_ID)
+    if ipc_fd is .Some(fd) { macos.loop.MainLoop.unwatch(loop_handle, fd) }
+    if sig_fd is .Some(fd) { macos.loop.MainLoop.unwatch(loop_handle, fd) }
+    close_signals_quiet(move signals)
+    ipc.service.ControlSocket.close(move socket)
+    macos.loop.MainLoop.close(move loop_handle)
+}
+
+priv fn close_signals_quiet(move signals: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let closed = try {
+        std.sys.Signals.close(move signals)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = closed
+}
+
+priv fn TagDaemon.handle_loop_event(mut d: TagDaemon, event: macos.loop.Event) needs {
+    macos.loop.MainLoop,
+    macos.ax.Accessibility,
+    macos.displays.Displays,
+    macos.windows.Windows,
+    macos.apps.Apps,
+    skylight.spaces.Spaces,
+    ipc.service.ControlSocket,
+    std.sys.Signals,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+} fails { TagDaemonError } {
+    match event {
+        .Ready(fd) => {
+            if d.ipc_fd == .Some(fd) { d.drain_ipc()? }
+            if d.sig_fd == .Some(fd) { d.drain_signals()? }
+        }
+        .Timer(id) => {
+            if id == POLL_TIMER_ID {
+                if !d.is_stopping {
+                    d.dispatcher.poll()
+                    d.publish_pending()
+                    macos.loop.MainLoop.after(d.loop_handle, POLL_TIMER_ID, POLL_INTERVAL_NS)
+                }
+            } else if id == IPC_TIMER_ID {
+                d.drain_ipc()?
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn TagDaemon.drain_ipc(mut d: TagDaemon) needs {
+    macos.loop.MainLoop,
+    macos.ax.Accessibility,
+    macos.displays.Displays,
+    macos.windows.Windows,
+    macos.apps.Apps,
+    skylight.spaces.Spaces,
+    ipc.service.ControlSocket,
+    std.sys.Fs,
+    std.sys.Process,
+} fails { TagDaemonError } {
+    if d.stopped { return }
+    let events = try { ipc.service.ControlSocket.poll(d.socket, .Some(0))? } catch { e => fail .Ipc(e) }
+    for event in move events {
+        match move event {
+            .Request { id, request } => {
+                if d.is_stopping {
+                    ipc.service.ControlSocket.reply(
+                        d.socket,
+                        id,
+                        ipc.server.Reply { response: ipc.message.ControlResponse.failure("Daemon is stopping.") },
+                    )
+                } else {
+                    let result = d.dispatcher.dispatch(request)
+                    d.publish_pending()
+                    match move result {
+                        .Reply(response) => {
+                            ipc.service.ControlSocket.reply(d.socket, id, ipc.server.Reply { response })
+                        }
+                        .Subscribe(response) => {
+                            ipc.service.ControlSocket.reply(
+                                d.socket,
+                                id,
+                                ipc.server.Reply { response, keep_open: true },
+                            )
+                        }
+                        .Shutdown(response) => {
+                            d.is_stopping = true
+                            macos.loop.MainLoop.cancel(d.loop_handle, POLL_TIMER_ID)
+                            ipc.service.ControlSocket.reply(
+                                d.socket,
+                                id,
+                                ipc.server.Reply { response, after_flush: .Stop },
+                            )
+                        }
+                    }
+                }
+            }
+            .InvalidRequest { id, error } => {
+                ipc.service.ControlSocket.reply(
+                    d.socket,
+                    id,
+                    ipc.server.Reply { response: ipc.message.ControlResponse.failure(error) },
+                )
+            }
+            .SubscriberClosed { .. } => {}
+            .Flushed(_) => {}
+            .Stopped => {
+                d.stopped = true
+            }
+        }
+    }
+    if d.is_stopping && !ipc.service.ControlSocket.is_running(d.socket) {
+        d.stopped = true
+    }
+}
+
+priv fn TagDaemon.drain_signals(mut d: TagDaemon) needs {
+    macos.loop.MainLoop,
+    macos.ax.Accessibility,
+    skylight.spaces.Spaces,
+    ipc.service.ControlSocket,
+    std.sys.Signals,
+    std.sys.Fs,
+    std.sys.Stdio,
+} fails { TagDaemonError } {
+    while !d.stopped {
+        let received = try { std.sys.Signals.try_recv(d.signals)? } catch { e => fail .Signal(e) }
+        let .Some(_) = received else { break }
+        if d.is_stopping { continue }
+        let failures = d.dispatcher.restore_all()
+        if failures.is_empty() {
+            d.is_stopping = true
+            d.stopped = true
+            macos.loop.MainLoop.cancel(d.loop_handle, POLL_TIMER_ID)
+            macos.loop.MainLoop.cancel(d.loop_handle, IPC_TIMER_ID)
+            ipc.service.ControlSocket.stop(d.socket)
+        } else {
+            let msg = std.text.join(failures, " ")
+            std.sys.Stdio.eprintln("stags: $msg")
+        }
+    }
+}
+
+priv fn TagDaemon.publish_pending(mut d: TagDaemon) needs { ipc.service.ControlSocket } {
+    if d.dispatcher.take_change() is .Some(change) {
+        ipc.service.ControlSocket.publish(d.socket, change)
+    }
+}
+
+priv fn TagDaemon.sync_ipc_timer(d: TagDaemon) needs { macos.loop.MainLoop, ipc.service.ControlSocket } {
+    if d.stopped {
+        macos.loop.MainLoop.cancel(d.loop_handle, IPC_TIMER_ID)
+        return
+    }
+    match ipc.service.ControlSocket.next_deadline_ns(d.socket) {
+        .Some(delay) => macos.loop.MainLoop.after(d.loop_handle, IPC_TIMER_ID, delay)
+        .None => macos.loop.MainLoop.cancel(d.loop_handle, IPC_TIMER_ID)
+    }
+}

@@ -1,0 +1,290 @@
+/// Hermetic `TagDaemon` tests and live Unix-socket integration tests.
+namespace stags
+
+priv const DAEMON_SPACE_1: skylight.types.SpaceId = skylight.types.SpaceId { value: 1 }
+
+priv fn setup_daemon_desktop(frame: macos.Rect) needs { macos.fake.Control, skylight.fake.Control } {
+    macos.fake.Control.set_displays([macos.Rect { x: 0.0, y: 0.0, width: 800.0, height: 600.0 }])
+    macos.fake.Control.activate(macos.apps.App {
+        pid: 100
+        name: "Test"
+        bundle_id: .Some("test.app")
+        kind: .Regular
+    })
+    macos.fake.Control.set_window(macos.fake.WindowSpec { id: 20, pid: 100, frame })
+    macos.fake.Control.set_focused_window(.Some(20))
+    skylight.fake.Control.set_active_space(.Some(DAEMON_SPACE_1))
+    skylight.fake.Control.set_window_spaces(20, [DAEMON_SPACE_1])
+}
+
+priv service ErrLog {
+    fn err_lines() -> Vec<str>
+}
+
+priv layer CaptureStdio: std.sys.Stdio, ErrLog {
+    let lines: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 { 0 }
+    fn read_in_max(mut _into: std.bytes.Bytes, _max: u64) -> u64 { 0 }
+    fn write_out(_bytes: [u8]) {}
+    fn write_err_bytes(_bytes: [u8]) {}
+    fn write_err_bytes_no_sigpipe(_bytes: [u8]) {}
+    fn is_tty(_fd: i32) -> bool { false }
+    fn eprintln(s: str) {
+        lines.with_mutex { mut v => v.push(s.clone()) }
+    }
+    fn err_lines() -> Vec<str> {
+        lines.with_mutex { mut v => v.clone() }
+    }
+}
+
+test "TagDaemon.run rejects startup without Accessibility trust" {
+    provide {
+        macos.fake.Mac,
+        skylight.fake.Spaces,
+        ipc.fake.Bus,
+        std.sys.Signals.Test,
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        CaptureStdio,
+    } {
+        macos.fake.Control.permit(false)
+        assert (try TagDaemon.run("/tmp/stags.sock", "/state/parking.json"))
+            is .Err(.Daemon(.AccessibilityPermission))
+    }
+}
+
+test "SIGINT refuses shutdown while restore fails, then exits cleanly once restore succeeds" {
+    provide {
+        macos.fake.Mac,
+        skylight.fake.Spaces,
+        ipc.fake.Bus,
+        std.sys.Signals.Test,
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        CaptureStdio,
+    } {
+        let original = macos.Rect { x: 100.0, y: 80.0, width: 150.0, height: 90.0 }
+        setup_daemon_desktop(original)
+
+        let journal_path = "/state/stags/parking.json"
+        let daemon = TagDaemon.start("/tmp/stags.sock", journal_path)?
+        defer TagDaemon.close(move daemon)
+
+        // Park the window via control socket.
+        let c1 = ipc.fake.Control.send(ipc.message.ControlRequest { command: "view", arguments: ["work"] })
+        assert daemon.step()?
+        let .Some(r1) = ipc.fake.Control.receive(c1) else { assert false; return }
+        assert r1.ok
+        let .Some(parked_frame) = macos.ax.Accessibility.window_frame(100, 20) else { assert false; return }
+
+        // Refuse restore and inject SIGINT -> daemon must stay alive, log error, and keep the journal.
+        macos.fake.Control.set_window(macos.fake.WindowSpec {
+            id: 20
+            pid: 100
+            frame: parked_frame
+            refuse_move: true
+        })
+        std.sys.Signals.Test.inject(.Int)
+        assert daemon.step()?
+        assert !daemon.is_stopped()
+        assert ipc.fake.Control.server_running()
+        assert ParkingJournal.open(journal_path)?.entries.len() == 1
+        assert ErrLog.err_lines() == ["stags: Could not restore window 20."]
+
+        // Allow restore and inject SIGTERM -> daemon restores window and stops cleanly.
+        macos.fake.Control.set_window(macos.fake.WindowSpec { id: 20, pid: 100, frame: parked_frame })
+        std.sys.Signals.Test.inject(.Term)
+        assert !daemon.step()?
+        assert daemon.is_stopped()
+        assert !ipc.fake.Control.server_running()
+        assert macos.ax.Accessibility.window_frame(100, 20) == .Some(original)
+        assert ParkingJournal.open(journal_path)?.entries.len() == 0
+    }
+}
+
+test "hermetic daemon broadcasts subscribe updates on changes and periodic timer polls" {
+    provide {
+        macos.fake.Mac,
+        skylight.fake.Spaces,
+        ipc.fake.Bus,
+        std.sys.Signals.Test,
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        CaptureStdio,
+    } {
+        let original = macos.Rect { x: 100.0, y: 80.0, width: 150.0, height: 90.0 }
+        setup_daemon_desktop(original)
+
+        let daemon = TagDaemon.start("/tmp/stags.sock", "/state/stags/parking.json")?
+        defer TagDaemon.close(move daemon)
+
+        // Subscribe receives initial snapshot.
+        let sub = ipc.fake.Control.send(ipc.message.ControlRequest { command: "subscribe" })
+        assert daemon.step()?
+        let .Some(initial) = ipc.fake.Control.receive(sub) else { assert false; return }
+        assert initial.ok
+        assert ipc.fake.Control.is_subscribed(sub)
+
+        // No-op `view 1` does not emit a duplicate broadcast.
+        let c_same = ipc.fake.Control.send(ipc.message.ControlRequest { command: "view", arguments: ["1"] })
+        assert daemon.step()?
+        let .Some(same_resp) = ipc.fake.Control.receive(c_same) else { assert false; return }
+        assert same_resp.value == initial.value
+        assert ipc.fake.Control.receive(sub) is .None
+
+        // Mutating command emits one broadcast with the updated snapshot.
+        let c_add = ipc.fake.Control.send(ipc.message.ControlRequest { command: "window-add", arguments: ["chat"] })
+        assert daemon.step()?
+        let .Some(changed) = ipc.fake.Control.receive(c_add) else { assert false; return }
+        assert changed.ok && changed.value != initial.value
+        let .Some(bcast) = ipc.fake.Control.receive(sub) else { assert false; return }
+        assert bcast.value == changed.value
+
+        // Adding a new window and advancing the 1s poll timer discovers it and broadcasts once.
+        macos.fake.Control.set_window(macos.fake.WindowSpec {
+            id: 21
+            pid: 100
+            frame: macos.Rect { x: 200.0, y: 120.0, width: 120.0, height: 80.0 }
+        })
+        skylight.fake.Control.set_window_spaces(21, [DAEMON_SPACE_1])
+        macos.fake.Control.advance(POLL_INTERVAL_NS)
+        assert daemon.step()?
+        let .Some(polled) = ipc.fake.Control.receive(sub) else { assert false; return }
+        let .Some(polled_val) = polled.value else { assert false; return }
+        assert polled_val.get("windows")?.len() == 2
+
+        // Clean stop shuts down the daemon.
+        let c_stop = ipc.fake.Control.send(ipc.message.ControlRequest { command: "stop" })
+        assert !daemon.step()?
+        let .Some(stopped) = ipc.fake.Control.receive(c_stop) else { assert false; return }
+        assert stopped.ok
+        assert daemon.is_stopped()
+    }
+}
+
+priv fn live_exchange(
+    mut daemon: TagDaemon,
+    path: str,
+    request: ipc.message.ControlRequest,
+) -> ipc.message.ControlResponse needs {
+    macos.loop.MainLoop,
+    macos.ax.Accessibility,
+    macos.displays.Displays,
+    macos.windows.Windows,
+    macos.apps.Apps,
+    skylight.spaces.Spaces,
+    ipc.service.ControlSocket,
+    std.sys.Signals,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} fails { TagDaemonError, ipc.Error } {
+    let client = ipc.client.Client.connect_with(ipc.client.Options {
+        path: path.clone()
+        service_name: "stags"
+    })?
+    defer ipc.client.Client.close(move client)
+    client.send_request(request)?
+    let _ = daemon.step()?
+    client.receive_response()?
+}
+
+test "live Unix-socket integration: query, subscribe broadcasts, retry restore, and stop" {
+    provide {
+        std.sys.Host,
+        ipc.Live,
+        macos.fake.Mac,
+        skylight.fake.Spaces,
+    } {
+        provide { std.sys.Signals.Test } {
+            // Short directory under /tmp to stay well within UNIX_PATH_MAX.
+            let stamp = std.sys.Clock.now() % 1_000_000_000
+            let dir = "/tmp/stags-int-$stamp"
+            std.sys.Fs.make_dir_all(dir)?
+            defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+            let sock_path = "$dir/c.sock"
+            let journal_path = "$dir/parking.json"
+            let original = macos.Rect { x: 100.0, y: 80.0, width: 150.0, height: 90.0 }
+            setup_daemon_desktop(original)
+
+            let daemon = TagDaemon.start(sock_path, journal_path)?
+            defer TagDaemon.close(move daemon)
+
+            // Open a real streaming subscriber over the Unix socket.
+            let subscriber = ipc.client.Client.connect_with(ipc.client.Options {
+                path: sock_path.clone()
+                service_name: "stags"
+                streaming: false
+            })?
+            defer ipc.client.Client.close(move subscriber)
+            subscriber.send_request(ipc.message.ControlRequest { command: "subscribe" })?
+            assert daemon.step()?
+            let initial = subscriber.receive_response()?
+            assert initial.ok
+
+            // Query matches the initial subscription snapshot.
+            let queried = live_exchange(mut daemon, sock_path, ipc.message.ControlRequest { command: "query" })?
+            assert queried.ok
+            assert queried.value == initial.value
+
+            // No-op `view 1` produces no broadcast; `window-add chat` broadcasts to subscriber.
+            let same = live_exchange(
+                mut daemon,
+                sock_path,
+                ipc.message.ControlRequest { command: "view", arguments: ["1"] },
+            )?
+            assert same.value == initial.value
+
+            let added = live_exchange(
+                mut daemon,
+                sock_path,
+                ipc.message.ControlRequest { command: "window-add", arguments: ["chat"] },
+            )?
+            assert added.ok && added.value != initial.value
+            assert subscriber.receive_response()?.value == added.value
+
+            // Park window on `view work`, then refuse restore on `stop` and `restore`.
+            let parked = live_exchange(
+                mut daemon,
+                sock_path,
+                ipc.message.ControlRequest { command: "view", arguments: ["work"] },
+            )?
+            assert parked.ok
+            assert subscriber.receive_response()?.value == parked.value
+            let .Some(parked_frame) = macos.ax.Accessibility.window_frame(100, 20) else { assert false; return }
+            assert parked_frame.x != original.x
+
+            macos.fake.Control.set_window(macos.fake.WindowSpec {
+                id: 20
+                pid: 100
+                frame: parked_frame
+                refuse_move: true
+            })
+            let failed_stop = live_exchange(mut daemon, sock_path, ipc.message.ControlRequest { command: "stop" })?
+            assert !failed_stop.ok
+            assert failed_stop.error == .Some("Could not restore window 20.")
+            assert !daemon.is_stopped()
+            assert ParkingJournal.open(journal_path)?.entries.get(WindowKey { pid: 100, id: 20 })?.original_frame
+                == WindowFrame.from_rect(original)
+
+            let failed_restore = live_exchange(mut daemon, sock_path, ipc.message.ControlRequest { command: "restore" })?
+            assert !failed_restore.ok
+            assert failed_restore.error == .Some("Could not restore window 20.")
+
+            // Allow restore and stop cleanly: window returns, journal clears, socket file is removed.
+            macos.fake.Control.set_window(macos.fake.WindowSpec { id: 20, pid: 100, frame: parked_frame })
+            let stopped = live_exchange(mut daemon, sock_path, ipc.message.ControlRequest { command: "stop" })?
+            assert stopped.ok
+            assert daemon.is_stopped()
+            assert macos.ax.Accessibility.window_frame(100, 20) == .Some(original)
+            assert ParkingJournal.open(journal_path)?.entries.len() == 0
+            assert !std.sys.Fs.exists(sock_path)?
+        }
+    }
+}

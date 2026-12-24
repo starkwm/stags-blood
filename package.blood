@@ -1,0 +1,47 @@
+/// `stags`: window tagging daemon for macOS, in pure Blood with no C sources.
+Package {
+    name: "stags"
+    src: "src"
+    entry: "stags.main"
+    batches: [
+        Batch { name: "stags", include: ["src/*.blood"], exclude: ["src/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["src/*_tests.blood"] }
+    ]
+    deps: [
+        Dep {
+            name: "macos"
+            source: .Git {
+                url: "https://github.com/starkwm/stark-blood.git"
+                rev: "19610451402a334ebab38e7e9f4d128b850754cf"
+                path: "pkg/macos"
+            }
+            allow_ffi: true
+            allow_callbacks: [
+                "stark_macos_app_changed",
+                "stark_macos_layout_changed",
+                "stark_macos_ready",
+                "stark_macos_tap",
+            ]
+        }
+        Dep {
+            name: "ipc"
+            source: .Git {
+                url: "https://github.com/starkwm/stark-blood.git"
+                rev: "19610451402a334ebab38e7e9f4d128b850754cf"
+                path: "pkg/ipc"
+            }
+            caps: [.Clock, .Fs, .Net]
+            allow_ffi: true
+        }
+        Dep {
+            name: "skylight"
+            source: .Git {
+                url: "https://github.com/starkwm/stark-blood.git"
+                rev: "19610451402a334ebab38e7e9f4d128b850754cf"
+                path: "pkg/skylight"
+            }
+            allow_ffi: true
+        }
+    ]
+    toolchain: "0.0.20"
+}

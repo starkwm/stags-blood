@@ -1,0 +1,26 @@
+/// Unit tests for `ParkingGeometry`.
+namespace stags
+
+test "position chooses a free edge with minimal overlap" {
+    let left = macos.Rect { x: 0.0, y: 0.0, width: 1000.0, height: 800.0 }
+    let right = macos.Rect { x: 1000.0, y: 0.0, width: 1000.0, height: 800.0 }
+    let window = macos.Rect { x: 100.0, y: 100.0, width: 400.0, height: 300.0 }
+    let point = ParkingGeometry.position(window, left, [left, right])
+    assert point.x == -399.0
+    assert point.y == 799.0
+}
+
+test "position prefers bottom-right on tie" {
+    let main = macos.Rect { x: 0.0, y: 0.0, width: 1440.0, height: 900.0 }
+    let window = macos.Rect { x: 100.0, y: 100.0, width: 400.0, height: 300.0 }
+    let point = ParkingGeometry.position(window, main, [main])
+    assert point == macos.Point { x: 1439.0, y: 899.0 }
+    let parked = macos.Rect { x: point.x, y: point.y, width: window.width, height: window.height }
+    assert ParkingGeometry.visible_area(parked, [main]) == 1.0
+}
+
+test "ax_frame converts screen vertical coordinates" {
+    let screen = macos.Rect { x: -1200.0, y: 200.0, width: 1200.0, height: 800.0 }
+    let frame = ax_frame(screen, 900.0)
+    assert frame == macos.Rect { x: -1200.0, y: -100.0, width: 1200.0, height: 800.0 }
+}

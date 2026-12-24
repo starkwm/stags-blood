@@ -1,0 +1,145 @@
+/// Persistent crash-recovery journal for parked window frames.
+namespace stags
+
+/// One persisted recovery record for a parked window.
+@derive(Eq, Show, std.Json)
+pub struct ParkingEntry {
+    @std.Json(rename: "bundleID")
+    pub bundle_id: str
+    @std.Json(rename: "originalFrame")
+    pub original_frame: WindowFrame
+    pub window: WindowKey
+}
+
+/// Errors loading or saving the parking journal.
+@derive(Eq, Show)
+pub enum JournalError {
+    Io(std.sys.IoError)
+    Decode(str)
+}
+
+/// Human-readable description of a journal error.
+pub fn JournalError.message(e: JournalError) -> str {
+    match e {
+        .Io(io) => io_error_message(io)
+        .Decode(detail) => detail.clone()
+    }
+}
+
+/// Formats a `std.sys.IoError` for user-facing messages.
+pub fn io_error_message(io: std.sys.IoError) -> str {
+    let reason = ipc.io_kind_message(io.kind)
+    if io.path.is_empty() { reason } else { "${io.path}: $reason" }
+}
+
+/// Expands a leading `~` or `~/` using `$HOME`.
+pub fn expand_tilde(path: str) -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { return path.clone() }
+    if path == "~" { return home }
+    if path.starts_with("~/") {
+        return std.path.join(home, path[2..path.len()].clone())
+    }
+    path.clone()
+}
+
+/// Atomic on-disk store of parked window frames keyed by `WindowKey`.
+pub struct ParkingJournal {
+    pub path: str
+    pub entries: Map<WindowKey, ParkingEntry>
+}
+
+/// Default journal location: `$XDG_STATE_HOME/stags/parking.json`, or `~/.local/state/stags/parking.json`.
+pub fn ParkingJournal.default_path() -> str needs { std.sys.Env } {
+    let base = match std.sys.Env.var("XDG_STATE_HOME") {
+        .Some(xdg) if !xdg.is_empty() => expand_tilde(xdg)
+        _ => {
+            let home = std.sys.Env.var("HOME") ?? ""
+            if home.is_empty() { ".local/state" } else { std.path.join(home, ".local/state") }
+        }
+    }
+    std.path.join(base, "stags/parking.json")
+}
+
+/// Loads an existing journal at `path`, or starts empty if the file does not exist.
+pub fn ParkingJournal.open(path: str) -> ParkingJournal needs { std.sys.Fs } fails { JournalError } {
+    let exists = try { std.sys.Fs.exists(path)? } catch {
+        e => fail JournalError.Io(e)
+    }
+    let entries = Map.new<WindowKey, ParkingEntry>()
+    if exists {
+        let text = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { kind, path: p } => fail JournalError.Io(std.sys.IoError { kind, path: p })
+            std.Malformed { .. } => fail JournalError.Decode("Parking journal is not valid UTF-8.")
+        }
+        let records = try { std.json.decode<Vec<ParkingEntry>>(text)? } catch {
+            bad => fail JournalError.Decode(bad.format())
+        }
+        for record in move records {
+            let key = record.window
+            entries.insert(key, move record)
+        }
+    }
+    ParkingJournal { path: path.clone(), entries: move entries }
+}
+
+/// Records `frame` for `window` and saves atomically, rolling back in-memory state if saving fails.
+pub fn ParkingJournal.record(
+    mut j: ParkingJournal,
+    frame: WindowFrame,
+    window: WindowKey,
+    bundle_id: str,
+) needs { std.sys.Fs } fails { JournalError } {
+    let previous = j.entries.clone()
+    j.entries.insert(
+        window,
+        ParkingEntry { bundle_id: bundle_id.clone(), original_frame: frame, window },
+    )
+    try {
+        j.save()?
+    } catch {
+        err => {
+            j.entries = move previous
+            fail err
+        }
+    }
+}
+
+/// Removes `window` from the journal and saves atomically, rolling back in-memory state if saving fails.
+pub fn ParkingJournal.remove(mut j: ParkingJournal, window: WindowKey) needs { std.sys.Fs } fails { JournalError } {
+    let previous = j.entries.clone()
+    let _ = j.entries.remove(window)
+    try {
+        j.save()?
+    } catch {
+        err => {
+            j.entries = move previous
+            fail err
+        }
+    }
+}
+
+priv fn ParkingJournal.save(j: ParkingJournal) needs { std.sys.Fs } fails { JournalError } {
+    if (try std.path.parent(j.path)) is .Ok(parent) {
+        if !parent.is_empty() {
+            try { std.sys.Fs.make_dir_all(parent)? } catch {
+                e => fail JournalError.Io(e)
+            }
+        }
+    }
+    let records: Vec<ParkingEntry> = []
+    j.entries.for_each { _, entry =>
+        records.push(entry.clone())
+    }
+    records.sort_by { a, b => compare_window_key(a.window, b.window) }
+    let compact = std.json.encode<Vec<ParkingEntry>>(records)
+    let pretty = try { std.json.format_pretty(compact)? } catch {
+        bad => fail JournalError.Decode(bad.format())
+    }
+    let bytes = std.bytes.of_str(pretty)
+    try {
+        std.sys.Fs.write_durable(j.path, bytes, .Ordered)?
+    } catch {
+        e => fail JournalError.Io(e)
+    }
+}

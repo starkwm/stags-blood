@@ -1,0 +1,73 @@
+/// Display-edge parking geometry in macOS Accessibility top-left coordinates.
+namespace stags
+
+/// Serializable window rectangle in Accessibility coordinates.
+@derive(Copy, Eq, Show, std.Json)
+pub struct WindowFrame {
+    pub height: f64
+    pub width: f64
+    pub x: f64
+    pub y: f64
+}
+
+/// Converts a `macos.Rect` into a `WindowFrame`.
+pub fn WindowFrame.from_rect(rect: macos.Rect) -> WindowFrame {
+    WindowFrame { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
+}
+
+/// Converts a `WindowFrame` back into a `macos.Rect`.
+pub fn WindowFrame.rect(f: WindowFrame) -> macos.Rect {
+    macos.Rect { x: f.x, y: f.y, width: f.width, height: f.height }
+}
+
+/// Namespace type for parking coordinate calculations.
+@derive(Copy)
+pub struct ParkingGeometry {}
+
+/// Converts an AppKit bottom-left screen frame into Accessibility top-left coordinates.
+priv fn ParkingGeometry.ax_frame(screen: macos.Rect, main_display_top: f64) -> macos.Rect {
+    macos.Rect {
+        x: screen.x
+        y: main_display_top - screen.max_y()
+        width: screen.width
+        height: screen.height
+    }
+}
+
+priv fn ax_frame(screen: macos.Rect, main_display_top: f64) -> macos.Rect {
+    ParkingGeometry.ax_frame(screen, main_display_top)
+}
+
+/// Places a window at a bottom corner of `display`, preferring bottom-right unless bottom-left
+/// has strictly less overlap across `displays`.
+pub fn ParkingGeometry.position(window: macos.Rect, display: macos.Rect, displays: [macos.Rect]) -> macos.Point {
+    let y = display.max_y() - 1.0
+    let left = macos.Point { x: display.x - window.width + 1.0, y }
+    let right = macos.Point { x: display.max_x() - 1.0, y }
+    let left_rect = macos.Rect { x: left.x, y: left.y, width: window.width, height: window.height }
+    let right_rect = macos.Rect { x: right.x, y: right.y, width: window.width, height: window.height }
+    let left_overlap = overlap(left_rect, displays)
+    let right_overlap = overlap(right_rect, displays)
+    if right_overlap <= left_overlap { right } else { left }
+}
+
+/// Total overlapping area between `window` and all rectangles in `displays`.
+pub fn ParkingGeometry.visible_area(window: macos.Rect, displays: [macos.Rect]) -> f64 {
+    overlap(window, displays)
+}
+
+priv fn overlap(window: macos.Rect, displays: [macos.Rect]) -> f64 {
+    if !window.is_valid() { return 0.0 }
+    let area = 0.0
+    for display in displays {
+        if !display.is_valid() { continue }
+        let ix0 = std.f64.max(window.x, display.x)
+        let iy0 = std.f64.max(window.y, display.y)
+        let ix1 = std.f64.min(window.max_x(), display.max_x())
+        let iy1 = std.f64.min(window.max_y(), display.max_y())
+        if ix1 > ix0 && iy1 > iy0 {
+            area += (ix1 - ix0) * (iy1 - iy0)
+        }
+    }
+    area
+}

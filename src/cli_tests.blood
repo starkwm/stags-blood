@@ -1,0 +1,109 @@
+/// Unit tests for `CLICommand` parsing and JSON output formatting.
+namespace stags
+
+test "local commands parse without opening a socket" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/Users/tester")
+        assert CLICommand.parse([])? == .Help
+        assert CLICommand.parse(["--help"])? == .Help
+        assert CLICommand.parse(["help"])? == .Help
+        assert CLICommand.parse(["--version"])? == .Version
+        assert CLICommand.parse(["daemon", "--socket", "/tmp/stags.sock"])?
+            == .Daemon { socket_path: "/tmp/stags.sock" }
+        assert CLICommand.parse(["daemon"])?
+            == .Daemon { socket_path: "/Users/tester/.config/stags/control.sock" }
+    }
+}
+
+test "client commands preserve tag order, window selection, and socket path" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/Users/tester")
+        let default_sock = "/Users/tester/.config/stags/control.sock"
+
+        assert CLICommand.parse(["query"])? == .Client {
+            request: ipc.message.ControlRequest { command: "query" }
+            socket_path: default_sock.clone()
+        }
+        assert CLICommand.parse(["subscribe"])? == .Client {
+            request: ipc.message.ControlRequest { command: "subscribe" }
+            socket_path: default_sock.clone()
+        }
+        assert CLICommand.parse(["restore"])? == .Client {
+            request: ipc.message.ControlRequest { command: "restore" }
+            socket_path: default_sock.clone()
+        }
+        assert CLICommand.parse(["stop"])? == .Client {
+            request: ipc.message.ControlRequest { command: "stop" }
+            socket_path: default_sock.clone()
+        }
+        assert CLICommand.parse(["view", "work", "chat"])? == .Client {
+            request: ipc.message.ControlRequest { command: "view", arguments: ["work", "chat"] }
+            socket_path: default_sock.clone()
+        }
+        assert CLICommand.parse(["view-toggle", "chat"])? == .Client {
+            request: ipc.message.ControlRequest { command: "view-toggle", arguments: ["chat"] }
+            socket_path: default_sock.clone()
+        }
+        assert CLICommand.parse(["window", "set", "work", "chat"])? == .Client {
+            request: ipc.message.ControlRequest { command: "window-set", arguments: ["work", "chat"] }
+            socket_path: default_sock.clone()
+        }
+        assert CLICommand.parse(["window", "--window", "4294967295", "add", "chat"])? == .Client {
+            request: ipc.message.ControlRequest {
+                command: "window-add"
+                arguments: ["chat"]
+                value: .Some(std.json.Value.from_u64(4294967295))
+            }
+            socket_path: default_sock.clone()
+        }
+        assert CLICommand.parse(["window", "remove", "work", "--window", "7"])? == .Client {
+            request: ipc.message.ControlRequest {
+                command: "window-remove"
+                arguments: ["work"]
+                value: .Some(std.json.Value.from_u64(7))
+            }
+            socket_path: default_sock.clone()
+        }
+        assert CLICommand.parse(["view", "--socket", "~/test", "1"])? == .Client {
+            request: ipc.message.ControlRequest { command: "view", arguments: ["1"] }
+            socket_path: "/Users/tester/test"
+        }
+    }
+}
+
+test "invalid commands fail before connecting" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/Users/tester")
+        let bad_cases: Vec<Vec<str>> = [
+            ["--version", "extra"],
+            ["daemon", "1"],
+            ["query", "--socket"],
+            ["query", "--window", "7"],
+            ["view"],
+            ["view-toggle", "1", "2"],
+            ["window", "set"],
+            ["window", "add", "1", "2"],
+            ["window", "remove", "1", "--window", "0"],
+            ["window", "set", "1", "--window", "4294967296"],
+            ["window", "unknown", "1"],
+            ["unknown"],
+        ]
+        for words in bad_cases {
+            assert (try CLICommand.parse(words)) is .Err(.InvalidArguments)
+        }
+    }
+}
+
+test "format_json_output sorts keys and switches between compact and pretty formatting" {
+    let obj = std.json.object()
+    obj.push("z", std.json.Value.from_u64(1))
+    obj.push("a", .Str { value: "first" })
+    let val = obj.finish()
+
+    let compact = format_json_output(val, true)
+    assert compact == r#"{"a":"first","z":1}"#
+
+    let pretty = format_json_output(val, false)
+    assert pretty.contains("\n")
+    assert pretty.find("\"a\"")? < pretty.find("\"z\"")?
+}

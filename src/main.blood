@@ -1,0 +1,117 @@
+/// Entry point for the `stags` daemon and control CLI.
+namespace stags
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, macos.Live, ipc.Live, skylight.Live } {
+        run_cli(std.os.args())
+    }
+}
+
+/// Executes a parsed `stags` CLI invocation, returning the process exit code (`0` or `1`).
+pub fn run_cli(arguments: [str]) -> u8 needs {
+    macos.loop.MainLoop,
+    macos.ax.Accessibility,
+    macos.displays.Displays,
+    macos.windows.Windows,
+    macos.apps.Apps,
+    skylight.spaces.Spaces,
+    ipc.service.ControlSocket,
+    std.sys.Signals,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    let cmd = try { CLICommand.parse(arguments)? } catch {
+        err => {
+            std.sys.Stdio.eprintln("stags: ${err.message()}")
+            return 1
+        }
+    }
+    match move cmd {
+        .Help => write_stdout("$USAGE\n")
+        .Version => write_stdout("stags version $VERSION\n")
+        .Daemon { socket_path } => {
+            let journal_path = ParkingJournal.default_path()
+            try {
+                TagDaemon.run(socket_path, journal_path)?
+                0
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("stags: ${err.message()}")
+                    1
+                }
+            }
+        }
+        .Client { request, socket_path } => {
+            try {
+                send_client_request(request, socket_path)?
+                0
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("stags: ${err.message()}")
+                    1
+                }
+            }
+        }
+    }
+}
+
+priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(text))?
+        0
+    } catch {
+        io => {
+            std.sys.Stdio.eprintln("stags: ${io_error_message(io)}")
+            1
+        }
+    }
+}
+
+priv fn send_client_request(
+    request: ipc.message.ControlRequest,
+    socket_path: str,
+) needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Stdio,
+} fails { CLIError } {
+    let streaming = request.command == "subscribe"
+    let client = try {
+        ipc.client.Client.connect_with(ipc.client.Options {
+            path: socket_path.clone()
+            service_name: "stags"
+            streaming
+        })?
+    } catch {
+        err => fail .Daemon(err.message())
+    }
+    defer ipc.client.Client.close(move client)
+
+    try { client.send_request(request)? } catch { err => fail .Daemon(err.message()) }
+    loop {
+        let response = try { client.receive_response()? } catch { err => fail .Daemon(err.message()) }
+        if response.value is .Some(val) {
+            let line = format_json_output(val, streaming)
+            try {
+                std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))?
+            } catch {
+                io => fail .Daemon(io_error_message(io))
+            }
+        }
+        if response.error is .Some(err_msg) {
+            fail .Daemon(err_msg)
+        }
+        if !response.ok {
+            fail .Daemon("Command failed.")
+        }
+        if !streaming { break }
+    }
+}
