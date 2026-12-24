@@ -16,9 +16,10 @@ Window tagging daemon for macOS, written in pure [Blood](https://blood-lang.org)
 
 ## Quick start
 
-Build the binary:
+Fetch the dependencies and build the binary:
 
 ```sh
+blood pkg fetch
 make build
 ```
 
