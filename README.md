@@ -11,7 +11,7 @@ Window tagging daemon for macOS, written in pure [Blood](https://blood-lang.org)
 ## Requirements
 
 - Apple silicon Mac with macOS 15 or later
-- [Blood](https://blood-lang.org) `0.0.20`
+- [Blood](https://blood-lang.org) `0.0.22`
 - Accessibility permission for `stags`
 
 ## Quick start
