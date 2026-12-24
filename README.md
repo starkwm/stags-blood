@@ -1,3 +1,7 @@
+<p align="center">
+    <img src="docs/stags-blood-banner.png" alt="stags-blood" width="600">
+</p>
+
 # stags-blood
 
 Window tagging daemon for macOS, written in pure [Blood](https://blood-lang.org) on [`stark-blood`](https://github.com/starkwm/stark-blood) (`macos`, `ipc`, and `skylight`) with no C sources or custom FFI.
